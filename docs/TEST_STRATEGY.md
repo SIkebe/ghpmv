@@ -57,6 +57,26 @@ dotnet publish src/Ghpmv.Cli -c Release --self-contained false -o artifacts/fdd
 dotnet artifacts/fdd/ghpmv.dll --version
 ```
 
+## 大規模 Item import の性能回帰テスト
+
+`LargeMigrationPerformanceTests` は通常の Core deterministic suite に含まれ、実 GitHub への通信は行いません。1,000 / 5,000 / 10,000 Items の snapshot と、その末尾3件以外が完了済みの実 SQLite resume state を用意します。`ItemImporter.ImportAsync`、`GitHubGraphQLClient`、`ImportLog.SaveAsync` は製品実装を実行し、HTTP handler だけを cursor pagination と作成結果を保持する疑似 API に置き換えます。Issue / Pull request の混在と Draft Issue をそれぞれ検証し、新規作成、位置復元、archive、完了後の再実行、全 target ID と再開状態の永続化を確認します。
+
+| 測定値 | 末尾3件の処理予算 |
+|---|---|
+| target 一覧の API requests | 最大 `3 × ceil(N / 100)`。返却 nodes は最大 `3 × N`。 |
+| API requests 全体 | 一覧 requests に加え、最大 `3 × 4`。 |
+| SQLite checkpoints | 最大 `3 × 5`。fixture 作成時の保存は除外。 |
+| SQLite logical payload bytes | 最大 `3 × 5 × N × 1,024` bytes。test 用 trigger で commit された INSERT / UPDATE の UTF-8 payload 長を累計。 |
+| 完了後の再実行 | 追加 API requests と SQLite writes がともに0。 |
+
+これらは増加を検出する上限であり、現在の全件走査や全ログ保存を必要な動作として要求するものではありません。走査・checkpoint・payload が減る最適化は通過します。API request / nodes の超過は handler 内でも打ち切り、退行時に CI の処理量が膨張することを防ぎます。成功時にもテスト出力へ requests、pages、nodes、checkpoints、logical payload bytes を記録します。
+
+```powershell
+dotnet test --project tests\Ghpmv.Core.Tests\Ghpmv.Core.Tests.csproj -c Release -- --filter-method "*LargeMigrationPerformanceTests*" --output Detailed
+```
+
+CI 負荷を抑えるため、各規模で新規 import するのは末尾3件だけです。測定値はこの末尾処理の実測値であり、N 件の新規移行全体の実測値や線形性能の証明ではありません。現在の新規 Item ごとの全件走査と全ログ保存による二次的な総処理量は未解消であり、このテストはそれ以上の増幅や完了済み Item の再処理を検出します。field values、assignee 解決、失敗・pending recovery、browser、ネットワーク遅延、rate limit、実行時間、allocation / CPU、SQLite journal / page の物理書込量は測定対象外です。SQLite schema / 保存形式を変更するときは test 用 trigger による計測も更新してください。
+
 ## 環境変数が必要なテスト
 
 実 API / browser E2E は、開発環境や fork PR で壊れないように、必要な secret や browser state が未設定なら skip します。
