@@ -1,0 +1,310 @@
+using System.Globalization;
+using System.Net;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using Ghpmv.Core.GitHub;
+using Ghpmv.Core.Import;
+using Ghpmv.Core.Snapshot;
+using Microsoft.Data.Sqlite;
+
+namespace Ghpmv.Core.Tests;
+
+public sealed class LargeMigrationPerformanceTests(ITestOutputHelper output)
+{
+    private const int TailSize = 3;
+    private const int PageSize = 100;
+    private static CancellationToken Token => TestContext.Current.CancellationToken;
+    private static readonly ImportResult Target = new()
+    {
+        ProjectId = "PVT_target",
+        ProjectNumber = 1,
+        Url = "https://example.test/orgs/target/projects/1",
+        Outcome = ProjectImportOutcome.Created,
+        FieldIds = new Dictionary<string, string>(),
+        OptionIds = new Dictionary<string, IReadOnlyDictionary<string, string>>(),
+        IterationIds = new Dictionary<string, IReadOnlyDictionary<string, string>>(),
+    };
+
+    [Theory]
+    [InlineData(1_000, false)]
+    [InlineData(5_000, false)]
+    [InlineData(10_000, false)]
+    [InlineData(1_000, true)]
+    [InlineData(5_000, true)]
+    [InlineData(10_000, true)]
+    public async Task Tail_import_has_bounded_work_and_completed_resume_does_no_remote_or_durable_work(
+        int itemCount, bool draft)
+    {
+        var directory = Directory.CreateTempSubdirectory("ghpmv-scale-").FullName;
+        try
+        {
+            using var lease = ResumeStateStore.AcquireOperationLease(directory);
+            var snapshot = CreateSnapshot(itemCount, draft);
+            await SeedCompletedPrefixAsync(snapshot, directory);
+            InstallWriteMeter(directory);
+            using var handler = new ScaleHandler(itemCount, draft);
+            using var client = new GitHubGraphQLClient(
+                "synthetic-token", new Uri("https://example.test/graphql"), handler, (_, _) => Task.CompletedTask);
+            var importer = new ItemImporter(client)
+            {
+                RepositoryMapping = new Dictionary<string, string> { ["source/repo"] = "target/repo" },
+            };
+
+            var result = await importer.ImportAsync(snapshot, Target, directory, Token);
+
+            Assert.Empty(result.Warnings);
+            Assert.Equal(TailSize, result.Created);
+            Assert.Equal(itemCount - TailSize, result.AlreadyComplete);
+            Assert.Equal(0, result.Resumed);
+            Assert.Equal(0, result.Skipped);
+            Assert.Equal(itemCount, handler.ItemCount);
+            Assert.Equal(TailSize, handler.Creates);
+            Assert.Equal(TailSize - 1, handler.Positions);
+            Assert.Equal(1, handler.Archives);
+            // Upper budgets, not a required scan count: indexing/batching may reduce these to zero.
+            Assert.InRange(handler.PageRequests, 0, TailSize * ((itemCount + PageSize - 1) / PageSize));
+            Assert.InRange(handler.ReturnedNodes, 0, (long)TailSize * itemCount);
+            Assert.InRange(handler.Requests, TailSize, handler.PageRequests + TailSize * 4);
+            var writes = ReadWriteMeter(directory);
+            Assert.InRange(writes.Checkpoints, 1, TailSize * 5);
+            Assert.InRange(writes.PayloadBytes, 1, (long)TailSize * 5 * itemCount * 1_024);
+            await AssertDurableCompletionAsync(snapshot, directory);
+
+            output.WriteLine(
+                $"items={itemCount}, draft={draft}, tail={TailSize}, requests={handler.Requests}, " +
+                $"pages={handler.PageRequests}, nodes={handler.ReturnedNodes}, " +
+                $"checkpoints={writes.Checkpoints}, logicalPayloadBytes={writes.PayloadBytes}");
+
+            var requestsBeforeResume = handler.Requests;
+            var resumed = await importer.ImportAsync(snapshot, Target, directory, Token);
+
+            Assert.Empty(resumed.Warnings);
+            Assert.Equal(itemCount, resumed.AlreadyComplete);
+            Assert.Equal(0, resumed.Created);
+            Assert.Equal(0, resumed.Resumed);
+            Assert.Equal(0, resumed.Skipped);
+            Assert.Equal(requestsBeforeResume, handler.Requests);
+            Assert.Equal(writes, ReadWriteMeter(directory));
+            await AssertDurableCompletionAsync(snapshot, directory);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    private static ProjectSnapshot CreateSnapshot(int count, bool draft) => new()
+    {
+        SchemaVersion = ProjectSnapshot.CurrentSchemaVersion,
+        Project = new() { Title = "Scale fixture", Public = false, Closed = false, Template = false },
+        Fields = [],
+        Views = [],
+        Workflows = [],
+        StatusUpdates = [],
+        LinkedRepositories = [],
+        LinkedTeams = [],
+        Items = Enumerable.Range(0, count).Select(index => new ItemSnapshot
+        {
+            Type = draft ? "DRAFT_ISSUE" : index % 2 == 0 ? "ISSUE" : "PULL_REQUEST",
+            Position = index,
+            IsArchived = index == count - 1,
+            Repository = draft ? null : "source/repo",
+            Number = draft ? null : index + 1,
+            Draft = draft ? new() { Title = $"Draft {index}", Body = "Body", Assignees = [] } : null,
+            FieldValues = [],
+        }).ToArray(),
+    };
+
+    private static async Task SeedCompletedPrefixAsync(ProjectSnapshot snapshot, string directory)
+    {
+        var log = new ImportLog
+        {
+            ProjectId = Target.ProjectId,
+            SourceSnapshotFingerprint = ImportLog.ComputeSnapshotFingerprint(snapshot),
+        };
+        foreach (var item in snapshot.Items.Take(snapshot.Items.Count - TailSize))
+        {
+            log.Items[Key(item.Position)] = ItemId(item.Position);
+            log.ItemStates[StateKey(item)] = new()
+            {
+                TargetItemId = ItemId(item.Position),
+                TargetContentIdentity = item.Draft is not null
+                    ? "DRAFT_ISSUE:assignees:"
+                    : $"{item.Type}:target/repo:{item.Number}",
+                FieldValuesApplied = true,
+                PositionApplied = true,
+                ArchiveApplied = true,
+            };
+        }
+        await log.SaveAsync(directory, Token);
+    }
+
+    private static async Task AssertDurableCompletionAsync(ProjectSnapshot snapshot, string directory)
+    {
+        var log = await ImportLog.LoadAsync(directory, Token);
+        Assert.NotNull(log);
+        Assert.Equal(snapshot.Items.Count, log.Items.Count);
+        Assert.Equal(snapshot.Items.Count, log.ItemStates.Count);
+        Assert.Empty(log.PendingContents);
+        Assert.Empty(log.PendingDrafts);
+        foreach (var item in snapshot.Items)
+        {
+            Assert.Equal(ItemId(item.Position), log.Items[Key(item.Position)]);
+            var state = log.ItemStates[StateKey(item)];
+            Assert.Equal(ItemId(item.Position), state.TargetItemId);
+            Assert.True(state.FieldValuesApplied);
+            Assert.True(state.PositionApplied);
+            Assert.True(state.ArchiveApplied);
+        }
+    }
+
+    private static string Key(int index) => index.ToString(CultureInfo.InvariantCulture);
+    private static string ItemId(int index) => $"PVTI_{Key(index)}";
+    private static string StateKey(ItemSnapshot item) => item.Draft is not null
+        ? $"DRAFT_ISSUE:{item.Draft.Title}:{item.Draft.Body}:::position:{Key(item.Position)}"
+        : $"{item.Type}:{item.Repository}:{item.Number}:position:{Key(item.Position)}";
+
+    private static SqliteConnection OpenDatabase(string directory)
+    {
+        var connection = new SqliteConnection(new SqliteConnectionStringBuilder
+        {
+            DataSource = Path.Combine(directory, ResumeStateStore.FileName),
+            Mode = SqliteOpenMode.ReadWrite,
+            Pooling = false,
+        }.ToString());
+        connection.Open();
+        return connection;
+    }
+
+    private static void InstallWriteMeter(string directory)
+    {
+        using var connection = OpenDatabase(directory);
+        using var command = connection.CreateCommand();
+        // Observe actual committed payloads without changing production persistence or counting fixture setup.
+        command.CommandText = """
+            CREATE TABLE scale_writes (checkpoints INTEGER NOT NULL, payload_bytes INTEGER NOT NULL);
+            INSERT INTO scale_writes VALUES (0, 0);
+            CREATE TRIGGER scale_insert AFTER INSERT ON resume_logs
+            WHEN NEW.name = 'import-log.json'
+            BEGIN
+                UPDATE scale_writes SET checkpoints = checkpoints + 1,
+                    payload_bytes = payload_bytes + length(CAST(NEW.payload AS BLOB));
+            END;
+            CREATE TRIGGER scale_update AFTER UPDATE ON resume_logs
+            WHEN NEW.name = 'import-log.json'
+            BEGIN
+                UPDATE scale_writes SET checkpoints = checkpoints + 1,
+                    payload_bytes = payload_bytes + length(CAST(NEW.payload AS BLOB));
+            END;
+            """;
+        command.ExecuteNonQuery();
+    }
+
+    private static (long Checkpoints, long PayloadBytes) ReadWriteMeter(string directory)
+    {
+        using var connection = OpenDatabase(directory);
+        using var command = connection.CreateCommand();
+        command.CommandText = "SELECT checkpoints, payload_bytes FROM scale_writes;";
+        using var reader = command.ExecuteReader();
+        Assert.True(reader.Read());
+        return (reader.GetInt64(0), reader.GetInt64(1));
+    }
+
+    private sealed class ScaleHandler(int count, bool draft) : HttpMessageHandler
+    {
+        private readonly List<int> items = Enumerable.Range(0, count - TailSize).ToList();
+        public int ItemCount => items.Count;
+        public int Requests { get; private set; }
+        public int PageRequests { get; private set; }
+        public long ReturnedNodes { get; private set; }
+        public int Creates { get; private set; }
+        public int Positions { get; private set; }
+        public int Archives { get; private set; }
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Requests++;
+            Assert.True(Requests <= TailSize * ((count + PageSize - 1) / PageSize + 4),
+                "API request budget exceeded; stopping the synthetic workload.");
+            using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(cancellationToken));
+            var query = body.RootElement.GetProperty("query").GetString()!;
+            var variables = body.RootElement.GetProperty("variables");
+            object data;
+            if (query.Contains("items(first:", StringComparison.Ordinal))
+            {
+                Assert.Contains("archivedStates: [ARCHIVED, NOT_ARCHIVED]", query, StringComparison.Ordinal);
+                var match = Regex.Match(query, @"items\(first:\s*(\d+)", RegexOptions.CultureInvariant);
+                var pageSize = int.Parse(match.Groups[1].Value, CultureInfo.InvariantCulture);
+                Assert.InRange(pageSize, 1, PageSize);
+                var offset = variables.TryGetProperty("after", out var after) && after.ValueKind == JsonValueKind.String
+                    ? int.Parse(after.GetString()!, CultureInfo.InvariantCulture)
+                    : 0;
+                Assert.InRange(offset, 0, items.Count);
+                var page = items.Skip(offset).Take(pageSize).Select(index => new
+                {
+                    id = ItemId(index),
+                    type = draft ? "DRAFT_ISSUE" : index % 2 == 0 ? "ISSUE" : "PULL_REQUEST",
+                    content = new { id = $"CONTENT_{Key(index)}", title = $"Draft {index}", body = "Body" },
+                }).ToArray();
+                PageRequests++;
+                ReturnedNodes += page.Length;
+                Assert.True(ReturnedNodes <= (long)TailSize * count, "Target enumeration work budget exceeded.");
+                var next = offset + page.Length;
+                data = new
+                {
+                    node = new
+                    {
+                        items = new
+                        {
+                            nodes = page,
+                            pageInfo = new { hasNextPage = next < items.Count, endCursor = Key(next) },
+                        },
+                    },
+                };
+            }
+            else if (query.Contains("issueOrPullRequest(number:", StringComparison.Ordinal))
+            {
+                var index = variables.GetProperty("number").GetInt32() - 1;
+                Assert.InRange(index, count - TailSize, count - 1);
+                data = new { repository = new { issueOrPullRequest = new { id = $"CONTENT_{Key(index)}" } } };
+            }
+            else if (query.Contains("addProjectV2ItemById(", StringComparison.Ordinal)
+                || query.Contains("addProjectV2DraftIssue(", StringComparison.Ordinal))
+            {
+                var index = draft
+                    ? int.Parse(variables.GetProperty("title").GetString()!["Draft ".Length..], CultureInfo.InvariantCulture)
+                    : int.Parse(variables.GetProperty("contentId").GetString()!["CONTENT_".Length..], CultureInfo.InvariantCulture);
+                Assert.InRange(index, count - TailSize, count - 1);
+                Assert.DoesNotContain(index, items);
+                items.Add(index);
+                Creates++;
+                data = draft
+                    ? (object)new { addProjectV2DraftIssue = new { projectItem = new { id = ItemId(index) } } }
+                    : new { addProjectV2ItemById = new { item = new { id = ItemId(index) } } };
+            }
+            else if (query.Contains("updateProjectV2ItemPosition(", StringComparison.Ordinal))
+            {
+                var index = count - TailSize + Positions;
+                Assert.Equal(ItemId(index), variables.GetProperty("itemId").GetString());
+                Assert.Equal(ItemId(index - 1), variables.GetProperty("afterId").GetString());
+                Positions++;
+                data = new { updateProjectV2ItemPosition = new { clientMutationId = "positioned" } };
+            }
+            else if (query.Contains("archiveProjectV2Item(", StringComparison.Ordinal))
+            {
+                Assert.Equal(ItemId(count - 1), variables.GetProperty("itemId").GetString());
+                Archives++;
+                data = new { archiveProjectV2Item = new { item = new { id = ItemId(count - 1) } } };
+            }
+            else
+            {
+                throw new InvalidOperationException($"Unexpected GraphQL operation: {query}");
+            }
+            return new(HttpStatusCode.OK)
+            {
+                Content = new StringContent(JsonSerializer.Serialize(new { data }), Encoding.UTF8, "application/json"),
+            };
+        }
+    }
+}
