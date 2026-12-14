@@ -506,13 +506,21 @@ public class ItemImporterLogicTests
     }
 
     [Fact]
+    public void Legacy_pending_draft_without_creator_uses_original_exclusions()
+    {
+        Assert.Equal("new", ItemImporter.SelectReconciledDraftItemId(
+            "operation", [("existing", null), ("new", null)], ["existing"], [], expectedCreatorId: null));
+    }
+
+    [Fact]
     public void SelectReconciledDraftItemId_returns_only_new_unimported_match()
     {
         var result = ItemImporter.SelectReconciledDraftItemId(
             "operation",
-            ["before", "already-imported", "created"],
+            [("before", null), ("already-imported", null), ("other", "U2"), ("created", "U1")],
             ["before"],
-            ["already-imported"]);
+            ["already-imported"],
+            "U1");
 
         Assert.Equal("created", result);
     }
@@ -522,9 +530,10 @@ public class ItemImporterLogicTests
     {
         var result = ItemImporter.SelectReconciledDraftItemId(
             "operation",
+            [("before", null), ("external", "U2")],
             ["before"],
-            ["before"],
-            []);
+            [],
+            "U1");
 
         Assert.Null(result);
     }
@@ -535,9 +544,10 @@ public class ItemImporterLogicTests
         var exception = Assert.Throws<InvalidOperationException>(
             () => ItemImporter.SelectReconciledDraftItemId(
                 "operation",
-                ["created-1", "created-2"],
+                [("created-1", "U1"), ("created-2", "U1")],
                 [],
-                []));
+                [],
+                "U1"));
 
         Assert.Contains("multiple new target items", exception.Message, StringComparison.Ordinal);
     }

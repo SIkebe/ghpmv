@@ -63,7 +63,7 @@ dotnet artifacts/fdd/ghpmv.dll --version
 
 | 測定値 | 末尾3件の処理予算 |
 |---|---|
-| target 一覧の API requests | 最大 `3 × ceil(N / 100)`。返却 nodes は最大 `3 × N`。 |
+| target 一覧の API requests | Draft Issue は最大 `ceil(N / 100)`、返却 nodes は最大 `N`。Issue / Pull request は最大 `3 × ceil(N / 100)`、返却 nodes は最大 `3 × N`。 |
 | API requests 全体 | 一覧 requests に加え、最大 `3 × 4`。 |
 | SQLite checkpoints | 最大 `3 × 5`。fixture 作成時の保存は除外。 |
 | SQLite logical payload bytes | 最大 `3 × 5 × N × 1,024` bytes。test 用 trigger で commit された INSERT / UPDATE の UTF-8 payload 長を累計。 |
@@ -75,7 +75,7 @@ dotnet artifacts/fdd/ghpmv.dll --version
 dotnet test --project tests\Ghpmv.Core.Tests\Ghpmv.Core.Tests.csproj -c Release -- --filter-method "*LargeMigrationPerformanceTests*" --output Detailed
 ```
 
-CI 負荷を抑えるため、各規模で新規 import するのは末尾3件だけです。測定値はこの末尾処理の実測値であり、N 件の新規移行全体の実測値や線形性能の証明ではありません。現在の新規 Item ごとの全件走査と全ログ保存による二次的な総処理量は未解消であり、このテストはそれ以上の増幅や完了済み Item の再処理を検出します。field values、assignee 解決、失敗・pending recovery、browser、ネットワーク遅延、rate limit、実行時間、allocation / CPU、SQLite journal / page の物理書込量は測定対象外です。SQLite schema / 保存形式を変更するときは test 用 trigger による計測も更新してください。
+大規模ケースの測定値は末尾3件の処理量であり、N 件の新規移行全体の実測値ではありません。空の target に Draft Issue 101件を新規作成するケースでは、一覧取得が1回で API requests が `2 × N + 2` 以下であることを確認します。応答消失時の再照合には追加の走査が必要です。SQLite への全ログ保存による累積処理量は依然として二次的に増え得ます。field values、assignee 解決、失敗・pending recovery、browser、ネットワーク遅延、rate limit、実行時間、allocation / CPU、SQLite journal / page の物理書込量は測定対象外です。SQLite schema / 保存形式を変更するときは test 用 trigger による計測も更新してください。
 
 ## 環境変数が必要なテスト
 

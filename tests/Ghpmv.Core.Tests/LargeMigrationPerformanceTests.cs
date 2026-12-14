@@ -63,8 +63,9 @@ public sealed class LargeMigrationPerformanceTests(ITestOutputHelper output)
             Assert.Equal(TailSize - 1, handler.Positions);
             Assert.Equal(1, handler.Archives);
             // Upper budgets, not a required scan count: indexing/batching may reduce these to zero.
-            Assert.InRange(handler.PageRequests, 0, TailSize * ((itemCount + PageSize - 1) / PageSize));
-            Assert.InRange(handler.ReturnedNodes, 0, (long)TailSize * itemCount);
+            var scans = draft ? 1 : TailSize;
+            Assert.InRange(handler.PageRequests, 0, scans * ((itemCount + PageSize - 1) / PageSize));
+            Assert.InRange(handler.ReturnedNodes, 0, (long)scans * itemCount);
             Assert.InRange(handler.Requests, TailSize, handler.PageRequests + TailSize * 4);
             var writes = ReadWriteMeter(directory);
             Assert.InRange(writes.Checkpoints, 1, TailSize * 5);
@@ -86,6 +87,31 @@ public sealed class LargeMigrationPerformanceTests(ITestOutputHelper output)
             Assert.Equal(0, resumed.Skipped);
             Assert.Equal(requestsBeforeResume, handler.Requests);
             Assert.Equal(writes, ReadWriteMeter(directory));
+            await AssertDurableCompletionAsync(snapshot, directory);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task Fresh_draft_import_scans_the_empty_target_only_once()
+    {
+        const int count = 101;
+        var directory = Directory.CreateTempSubdirectory("ghpmv-scale-").FullName;
+        try
+        {
+            using var lease = ResumeStateStore.AcquireOperationLease(directory);
+            using var handler = new ScaleHandler(count, draft: true, newItems: count);
+            using var client = new GitHubGraphQLClient("token", null, handler, (_, _) => Task.CompletedTask);
+            var snapshot = CreateSnapshot(count, draft: true);
+            var result = await new ItemImporter(client).ImportAsync(snapshot, Target, directory, Token);
+
+            Assert.Equal(count, result.Created);
+            Assert.Equal(1, handler.PageRequests);
+            Assert.Equal(0, handler.ReturnedNodes);
+            Assert.InRange(handler.Requests, count, 2 * count + 2);
             await AssertDurableCompletionAsync(snapshot, directory);
         }
         finally
@@ -211,9 +237,9 @@ public sealed class LargeMigrationPerformanceTests(ITestOutputHelper output)
         return (reader.GetInt64(0), reader.GetInt64(1));
     }
 
-    private sealed class ScaleHandler(int count, bool draft) : HttpMessageHandler
+    private sealed class ScaleHandler(int count, bool draft, int newItems = TailSize) : HttpMessageHandler
     {
-        private readonly List<int> items = Enumerable.Range(0, count - TailSize).ToList();
+        private readonly List<int> items = Enumerable.Range(0, count - newItems).ToList();
         public int ItemCount => items.Count;
         public int Requests { get; private set; }
         public int PageRequests { get; private set; }
@@ -225,13 +251,17 @@ public sealed class LargeMigrationPerformanceTests(ITestOutputHelper output)
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             Requests++;
-            Assert.True(Requests <= TailSize * ((count + PageSize - 1) / PageSize + 4),
+            Assert.True(Requests <= newItems * ((count + PageSize - 1) / PageSize + 4),
                 "API request budget exceeded; stopping the synthetic workload.");
             using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(cancellationToken));
             var query = body.RootElement.GetProperty("query").GetString()!;
-            var variables = body.RootElement.GetProperty("variables");
+            body.RootElement.TryGetProperty("variables", out var variables);
             object data;
-            if (query.Contains("items(first:", StringComparison.Ordinal))
+            if (query.Contains("viewer { id }", StringComparison.Ordinal))
+            {
+                data = new { viewer = new { id = "U_sender" } };
+            }
+            else if (query.Contains("items(first:", StringComparison.Ordinal))
             {
                 Assert.Contains("archivedStates: [ARCHIVED, NOT_ARCHIVED]", query, StringComparison.Ordinal);
                 var match = Regex.Match(query, @"items\(first:\s*(\d+)", RegexOptions.CultureInvariant);
@@ -266,7 +296,7 @@ public sealed class LargeMigrationPerformanceTests(ITestOutputHelper output)
             else if (query.Contains("issueOrPullRequest(number:", StringComparison.Ordinal))
             {
                 var index = variables.GetProperty("number").GetInt32() - 1;
-                Assert.InRange(index, count - TailSize, count - 1);
+                Assert.InRange(index, count - newItems, count - 1);
                 data = new { repository = new { issueOrPullRequest = new { id = $"CONTENT_{Key(index)}" } } };
             }
             else if (query.Contains("addProjectV2ItemById(", StringComparison.Ordinal)
@@ -275,7 +305,7 @@ public sealed class LargeMigrationPerformanceTests(ITestOutputHelper output)
                 var index = draft
                     ? int.Parse(variables.GetProperty("title").GetString()!["Draft ".Length..], CultureInfo.InvariantCulture)
                     : int.Parse(variables.GetProperty("contentId").GetString()!["CONTENT_".Length..], CultureInfo.InvariantCulture);
-                Assert.InRange(index, count - TailSize, count - 1);
+                Assert.InRange(index, count - newItems, count - 1);
                 Assert.DoesNotContain(index, items);
                 items.Add(index);
                 Creates++;
@@ -285,9 +315,9 @@ public sealed class LargeMigrationPerformanceTests(ITestOutputHelper output)
             }
             else if (query.Contains("updateProjectV2ItemPosition(", StringComparison.Ordinal))
             {
-                var index = count - TailSize + Positions;
+                var index = count - newItems + Positions;
                 Assert.Equal(ItemId(index), variables.GetProperty("itemId").GetString());
-                Assert.Equal(ItemId(index - 1), variables.GetProperty("afterId").GetString());
+                Assert.Equal(index == 0 ? null : ItemId(index - 1), variables.GetProperty("afterId").GetString());
                 Positions++;
                 data = new { updateProjectV2ItemPosition = new { clientMutationId = "positioned" } };
             }

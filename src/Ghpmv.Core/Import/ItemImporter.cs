@@ -87,6 +87,8 @@ public sealed class ItemImporter
         var resumed = 0;
         var alreadyComplete = 0;
         var skipped = 0;
+        string? draftCreatorId = null;
+        string[]? initialDraftIds = null;
 
         for (var index = 0; index < items.Count; index++)
         {
@@ -173,19 +175,18 @@ public sealed class ItemImporter
                         }
                         else
                         {
-                            var existingIds = await FindMatchingDraftItemIdsAsync(
-                                target.ProjectId,
-                                item.Draft.Title,
-                                body,
-                                cancellationToken).ConfigureAwait(false);
+                            draftCreatorId ??= await GetDraftCreatorIdAsync(cancellationToken).ConfigureAwait(false);
+                            // Exclude even Drafts edited after this scan. Later creates are excluded by log.Items.
+                            initialDraftIds ??= await ReadDraftBaselineAsync(target.ProjectId, log.Items.Values, cancellationToken).ConfigureAwait(false);
                             pendingDraft = new PendingDraftOperation
                             {
+                                CreatorId = draftCreatorId,
                                 OperationId = Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture),
                                 AttemptedAt = DateTimeOffset.UtcNow,
                                 Title = item.Draft.Title,
                                 Body = body,
                                 AssigneeIds = [.. assigneeIds],
-                                ExistingItemIds = [.. existingIds],
+                                ExistingItemIds = initialDraftIds,
                             };
                             log.PendingDrafts[key] = pendingDraft;
                             await log.SaveAsync(logDirectory, cancellationToken).ConfigureAwait(false);
@@ -553,13 +554,64 @@ public sealed class ItemImporter
         return data.GetProperty("addProjectV2DraftIssue").GetProperty("projectItem").GetProperty("id").GetString();
     }
 
-    private async Task<IReadOnlyList<string>> FindMatchingDraftItemIdsAsync(
+    private async Task<string> GetDraftCreatorIdAsync(CancellationToken cancellationToken)
+    {
+        var data = await _client.QueryAsync("query { viewer { id } }", cancellationToken: cancellationToken).ConfigureAwait(false);
+        if (data.TryGetProperty("viewer", out var viewer) && viewer.ValueKind == JsonValueKind.Object
+            && viewer.TryGetProperty("id", out var id) && id.ValueKind == JsonValueKind.String
+            && id.GetString() is { } viewerId && !string.IsNullOrWhiteSpace(viewerId))
+        {
+            return viewerId;
+        }
+
+        throw new GitHubGraphQLException("Cannot record the target viewer ID before creating a Draft Issue.");
+    }
+
+    private async Task<string[]> ReadDraftBaselineAsync(
+        string projectId, IEnumerable<string> importedIds, CancellationToken cancellationToken)
+    {
+        var imported = importedIds.ToHashSet(StringComparer.Ordinal);
+        var ids = new List<string>();
+        await foreach (var node in _client.QueryPaginatedAsync(
+            """
+            query($projectId: ID!, $after: String) {
+              node(id: $projectId) {
+                ... on ProjectV2 {
+                  items(first: 100, after: $after, archivedStates: [ARCHIVED, NOT_ARCHIVED]) {
+                    nodes { id type }
+                    pageInfo { hasNextPage endCursor }
+                  }
+                }
+              }
+            }
+            """,
+            new { projectId }, "node.items", cancellationToken: cancellationToken).ConfigureAwait(false))
+        {
+            if (node.GetProperty("type").GetString() != "DRAFT_ISSUE")
+            {
+                continue;
+            }
+
+            var id = node.GetProperty("id").GetString();
+            if (string.IsNullOrWhiteSpace(id))
+            {
+                throw new GitHubGraphQLException("Missing Draft Issue item ID in the target baseline.");
+            }
+
+            if (!imported.Contains(id))
+            {
+                ids.Add(id);
+            }
+        }
+        return ids.ToArray();
+    }
+
+    private async Task<List<(string Id, string? CreatorId)>> FindMatchingDraftsAsync(
         string projectId,
-        string title,
-        string? body,
+        PendingDraftOperation pending,
         CancellationToken cancellationToken)
     {
-        var ids = new List<string>();
+        var matches = new List<(string Id, string? CreatorId)>();
         await foreach (var node in _client.QueryPaginatedAsync(
             """
             query($projectId: ID!, $after: String) {
@@ -569,7 +621,7 @@ public sealed class ItemImporter
                     nodes {
                       id
                       type
-                      content { ... on DraftIssue { title body } }
+                      content { ... on DraftIssue { title body creator { ... on Node { id } } } }
                     }
                     pageInfo { hasNextPage endCursor }
                   }
@@ -584,22 +636,27 @@ public sealed class ItemImporter
             var content = node.GetProperty("content");
             if (!string.Equals(node.GetProperty("type").GetString(), "DRAFT_ISSUE", StringComparison.Ordinal)
                 || content.ValueKind != JsonValueKind.Object
-                || !string.Equals(content.GetProperty("title").GetString(), title, StringComparison.Ordinal)
+                || !string.Equals(content.GetProperty("title").GetString(), pending.Title, StringComparison.Ordinal)
                 || !string.Equals(
                     NormalizeDraftBody(content.GetProperty("body").GetString()),
-                    NormalizeDraftBody(body),
+                    NormalizeDraftBody(pending.Body),
                     StringComparison.Ordinal))
             {
                 continue;
             }
 
-            if (node.GetProperty("id").GetString() is { } id)
+            var id = node.GetProperty("id").GetString();
+            if (string.IsNullOrWhiteSpace(id))
             {
-                ids.Add(id);
+                throw new GitHubGraphQLException("Missing target Draft Issue item ID.");
             }
+
+            var creatorId = content.TryGetProperty("creator", out var creator) && creator.ValueKind == JsonValueKind.Object
+                && creator.TryGetProperty("id", out var actorId) ? actorId.GetString() : null;
+            matches.Add((id, creatorId));
         }
 
-        return ids;
+        return matches;
     }
 
     private async Task<string> ReconcilePendingDraftAsync(
@@ -610,16 +667,13 @@ public sealed class ItemImporter
     {
         for (var attempt = 0; attempt < 3; attempt++)
         {
-            var matchingIds = await FindMatchingDraftItemIdsAsync(
-                projectId,
-                pending.Title,
-                pending.Body,
-                cancellationToken).ConfigureAwait(false);
+            var matches = await FindMatchingDraftsAsync(projectId, pending, cancellationToken).ConfigureAwait(false);
             var itemId = SelectReconciledDraftItemId(
                 pending.OperationId,
-                matchingIds,
+                matches,
                 pending.ExistingItemIds,
-                importedIds);
+                importedIds,
+                pending.CreatorId);
             if (itemId is not null)
             {
                 return itemId;
@@ -712,20 +766,45 @@ public sealed class ItemImporter
 
     internal static string? SelectReconciledDraftItemId(
         string operationId,
-        IEnumerable<string> matchingIds,
+        IEnumerable<(string Id, string? CreatorId)> matches,
         IEnumerable<string> existingIds,
-        IEnumerable<string> importedIds)
+        IEnumerable<string> importedIds,
+        string? expectedCreatorId)
     {
         var excluded = new HashSet<string>(existingIds, StringComparer.Ordinal);
         excluded.UnionWith(importedIds);
-        var candidates = matchingIds.Where(id => !excluded.Contains(id)).Distinct(StringComparer.Ordinal).ToArray();
-        return candidates.Length switch
+        string? candidate = null;
+        foreach (var (id, creatorId) in matches)
         {
-            0 => null,
-            1 => candidates[0],
-            _ => throw new InvalidOperationException(
-                $"Pending draft operation '{operationId}' matches multiple new target items. Reconcile the target manually before resuming."),
-        };
+            if (excluded.Contains(id))
+            {
+                continue;
+            }
+
+            if (expectedCreatorId is not null)
+            {
+                if (string.IsNullOrWhiteSpace(creatorId))
+                {
+                    throw new InvalidOperationException(
+                        $"Cannot verify the creator for pending draft operation '{operationId}'. Reconcile the target manually.");
+                }
+
+                if (creatorId != expectedCreatorId)
+                {
+                    continue;
+                }
+            }
+
+            if (candidate is not null && candidate != id)
+            {
+                throw new InvalidOperationException(
+                    $"Pending draft operation '{operationId}' matches multiple new target items. Reconcile the target manually before resuming.");
+            }
+
+            candidate = id;
+        }
+
+        return candidate;
     }
 
     private static string NormalizeDraftBody(string? body) => body ?? string.Empty;

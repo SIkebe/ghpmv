@@ -103,6 +103,7 @@ public sealed record ImportLog
                 || pair.Value is null
                 || string.IsNullOrWhiteSpace(pair.Value.OperationId)
                 || pair.Value.AssigneeIds is null
+                || (pair.Value.CreatorId is not null && string.IsNullOrWhiteSpace(pair.Value.CreatorId))
                 || pair.Value.ExistingItemIds is null
                 || pair.Value.AssigneeIds.Any(string.IsNullOrWhiteSpace)
                 || pair.Value.ExistingItemIds.Any(string.IsNullOrWhiteSpace))
@@ -202,6 +203,9 @@ public sealed record ImportItemState
 
 public sealed record PendingDraftOperation
 {
+    /// <summary>Target viewer at send time. Absent in legacy pending records.</summary>
+    public string? CreatorId { get; init; }
+
     public required string OperationId { get; init; }
 
     public required DateTimeOffset AttemptedAt { get; init; }
