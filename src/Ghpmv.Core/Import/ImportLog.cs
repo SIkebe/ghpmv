@@ -163,6 +163,12 @@ public sealed record ImportLog
         return Path.Combine(directory, ResumeStateStore.FileName);
     }
 
+    internal Task SaveStateAsync(string directory, string stateKey, CancellationToken token) =>
+        ResumeStateStore.SaveCheckpointAsync(directory, this, entries => entries.SaveState(this, stateKey), token);
+
+    internal Task SaveStatusAsync(string directory, string key, CancellationToken token) =>
+        ResumeStateStore.SaveCheckpointAsync(directory, this, entries => entries.SaveStatus(this, key), token);
+
     public static string ComputeSnapshotFingerprint(ProjectSnapshot snapshot)
     {
         ArgumentNullException.ThrowIfNull(snapshot);

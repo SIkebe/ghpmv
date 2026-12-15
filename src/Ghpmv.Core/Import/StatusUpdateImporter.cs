@@ -102,7 +102,7 @@ public sealed class StatusUpdateImporter
                         ProjectId = target.ProjectId,
                     };
                     log.PendingStatusUpdates[key] = pending;
-                    await log.SaveAsync(logDirectory, cancellationToken).ConfigureAwait(false);
+                    await log.SaveStatusAsync(logDirectory, key, cancellationToken).ConfigureAwait(false);
                     OnProgress?.Invoke($"{prefix} Creating status update at snapshot sequence {entry.SourceIndex}...");
 
                     try
@@ -117,7 +117,7 @@ public sealed class StatusUpdateImporter
                     {
                         log.PendingStatusUpdates.Remove(key);
                         await ResumeStateStore.PersistFailureAsync(exception,
-                            () => log.SaveAsync(logDirectory, CancellationToken.None)).ConfigureAwait(false);
+                            () => log.SaveStatusAsync(logDirectory, key, CancellationToken.None)).ConfigureAwait(false);
                         throw;
                     }
 
@@ -126,7 +126,7 @@ public sealed class StatusUpdateImporter
 
                 log.StatusUpdates[key] = targetId;
                 log.PendingStatusUpdates.Remove(key);
-                await log.SaveAsync(logDirectory, cancellationToken).ConfigureAwait(false);
+                await log.SaveStatusAsync(logDirectory, key, cancellationToken).ConfigureAwait(false);
             }
             catch (Exception exception) when (MigrationDiagnostics.Capture(exception))
             {

@@ -69,7 +69,8 @@ public sealed class LargeMigrationPerformanceTests(ITestOutputHelper output)
             Assert.InRange(handler.Requests, TailSize, handler.PageRequests + TailSize * 4);
             var writes = ReadWriteMeter(directory);
             Assert.InRange(writes.Checkpoints, 1, TailSize * 5);
-            Assert.InRange(writes.PayloadBytes, 1, (long)TailSize * 5 * itemCount * 1_024);
+            Assert.InRange(writes.PayloadBytes, 1, TailSize * 5L * 1_024);
+            Assert.InRange(writes.EntryWrites, TailSize, TailSize * 8);
             await AssertDurableCompletionAsync(snapshot, directory);
 
             output.WriteLine(
@@ -95,23 +96,30 @@ public sealed class LargeMigrationPerformanceTests(ITestOutputHelper output)
         }
     }
 
-    [Fact]
-    public async Task Fresh_draft_import_scans_the_empty_target_only_once()
+    [Theory]
+    [InlineData(0)]
+    [InlineData(100)]
+    public async Task Fresh_draft_import_reads_and_writes_the_baseline_only_once(int existing)
     {
         const int count = 101;
         var directory = Directory.CreateTempSubdirectory("ghpmv-scale-").FullName;
         try
         {
             using var lease = ResumeStateStore.AcquireOperationLease(directory);
-            using var handler = new ScaleHandler(count, draft: true, newItems: count);
+            using var handler = new ScaleHandler(count, draft: true, newItems: count, existingDrafts: existing);
             using var client = new GitHubGraphQLClient("token", null, handler, (_, _) => Task.CompletedTask);
             var snapshot = CreateSnapshot(count, draft: true);
+            await InitializeMeterAsync(snapshot, directory);
             var result = await new ItemImporter(client).ImportAsync(snapshot, Target, directory, Token);
 
             Assert.Equal(count, result.Created);
             Assert.Equal(1, handler.PageRequests);
-            Assert.Equal(0, handler.ReturnedNodes);
+            Assert.Equal(existing, handler.ReturnedNodes);
             Assert.InRange(handler.Requests, count, 2 * count + 2);
+            var writes = ReadWriteMeter(directory);
+            Assert.Equal(1, writes.Baselines);
+            Assert.InRange(writes.PayloadBytes, 1, count * 4_096L + existing * 32);
+            output.WriteLine($"drafts={count}, baseline={existing}, checkpoints={writes.Checkpoints}, logicalPayloadBytes={writes.PayloadBytes}");
             await AssertDurableCompletionAsync(snapshot, directory);
         }
         finally
@@ -133,6 +141,7 @@ public sealed class LargeMigrationPerformanceTests(ITestOutputHelper output)
         {
             using var lease = ResumeStateStore.AcquireOperationLease(directory);
             var snapshot = CreateSnapshot(itemCount, draft);
+            await InitializeMeterAsync(snapshot, directory);
             using var handler = new ScaleHandler(itemCount, draft, newItems: itemCount);
             using var client = new GitHubGraphQLClient(
                 "synthetic-token", new Uri("https://example.test/graphql"), handler, (_, _) => Task.CompletedTask);
@@ -152,7 +161,10 @@ public sealed class LargeMigrationPerformanceTests(ITestOutputHelper output)
             Assert.Equal(0, handler.ReturnedNodes);
             Assert.InRange(handler.Requests, itemCount, 4 * itemCount);
             await AssertDurableCompletionAsync(snapshot, directory);
-            output.WriteLine($"newItems={itemCount}, requests={handler.Requests}, pages={handler.PageRequests}, nodes={handler.ReturnedNodes}");
+            var writes = ReadWriteMeter(directory);
+            Assert.InRange(writes.EntryWrites, itemCount, itemCount * 8);
+            Assert.InRange(writes.PayloadBytes, 1, itemCount * 4_096L);
+            output.WriteLine($"newItems={itemCount}, requests={handler.Requests}, pages={handler.PageRequests}, nodes={handler.ReturnedNodes}, checkpoints={writes.Checkpoints}, logicalPayloadBytes={writes.PayloadBytes}");
         }
         finally
         {
@@ -243,14 +255,24 @@ public sealed class LargeMigrationPerformanceTests(ITestOutputHelper output)
         return connection;
     }
 
+    private static async Task InitializeMeterAsync(ProjectSnapshot snapshot, string directory)
+    {
+        await new ImportLog
+        {
+            ProjectId = Target.ProjectId,
+            SourceSnapshotFingerprint = ImportLog.ComputeSnapshotFingerprint(snapshot),
+        }.SaveAsync(directory, Token);
+        InstallWriteMeter(directory);
+    }
+
     private static void InstallWriteMeter(string directory)
     {
         using var connection = OpenDatabase(directory);
         using var command = connection.CreateCommand();
         // Observe actual committed payloads without changing production persistence or counting fixture setup.
         command.CommandText = """
-            CREATE TABLE scale_writes (checkpoints INTEGER NOT NULL, payload_bytes INTEGER NOT NULL);
-            INSERT INTO scale_writes VALUES (0, 0);
+            CREATE TABLE scale_writes (checkpoints INTEGER, payload_bytes INTEGER, entries INTEGER, baselines INTEGER);
+            INSERT INTO scale_writes VALUES (0, 0, 0, 0);
             CREATE TRIGGER scale_insert AFTER INSERT ON resume_logs
             WHEN NEW.name = 'import-log.json'
             BEGIN
@@ -265,21 +287,39 @@ public sealed class LargeMigrationPerformanceTests(ITestOutputHelper output)
             END;
             """;
         command.ExecuteNonQuery();
+        foreach (var operation in new[] { "INSERT", "UPDATE", "DELETE" })
+        {
+            var row = operation == "DELETE" ? "OLD" : "NEW";
+            command.CommandText = $"""
+                CREATE TRIGGER entry_{operation} AFTER {operation} ON item_entries
+                BEGIN
+                    UPDATE scale_writes SET entries = entries + 1,
+                        payload_bytes = payload_bytes + length(CAST({row}.section || {row}.key ||
+                            {row}.payload || coalesce({row}.baseline_id, '') AS BLOB));
+                END;
+                CREATE TRIGGER baseline_{operation} AFTER {operation} ON draft_baselines
+                BEGIN
+                    UPDATE scale_writes SET baselines = baselines + 1,
+                        payload_bytes = payload_bytes + length(CAST({row}.id || {row}.payload AS BLOB));
+                END;
+                """;
+            command.ExecuteNonQuery();
+        }
     }
 
-    private static (long Checkpoints, long PayloadBytes) ReadWriteMeter(string directory)
+    private static (long Checkpoints, long PayloadBytes, long EntryWrites, long Baselines) ReadWriteMeter(string directory)
     {
         using var connection = OpenDatabase(directory);
         using var command = connection.CreateCommand();
-        command.CommandText = "SELECT checkpoints, payload_bytes FROM scale_writes;";
+        command.CommandText = "SELECT checkpoints, payload_bytes, entries, baselines FROM scale_writes;";
         using var reader = command.ExecuteReader();
         Assert.True(reader.Read());
-        return (reader.GetInt64(0), reader.GetInt64(1));
+        return (reader.GetInt64(0), reader.GetInt64(1), reader.GetInt64(2), reader.GetInt64(3));
     }
 
-    private sealed class ScaleHandler(int count, bool draft, int newItems = TailSize) : HttpMessageHandler
+    private sealed class ScaleHandler(int count, bool draft, int newItems = TailSize, int existingDrafts = 0) : HttpMessageHandler
     {
-        private readonly List<int> items = Enumerable.Range(0, count - newItems).ToList();
+        private readonly List<int> items = Enumerable.Range(-existingDrafts, count - newItems + existingDrafts).ToList();
         public int ItemCount => items.Count;
         public int Requests { get; private set; }
         public int PageRequests { get; private set; }

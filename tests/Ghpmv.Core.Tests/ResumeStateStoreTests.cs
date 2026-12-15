@@ -13,6 +13,80 @@ public sealed class ResumeStateStoreTests : IDisposable
     private static ImportLog Log => new() { ProjectId = "PVT_target", SourceSnapshotFingerprint = "original" };
 
     [Fact]
+    public async Task Version_one_report_is_read_only_and_failed_upgrade_can_be_retried_without_losing_either_log()
+    {
+        var log = Log;
+        log.Items["2"] = "I2";
+        log.ItemStates["source-key"] = new() { TargetItemId = "I2", TargetContentIdentity = "issue", PositionError = "retry" };
+        log.PendingContents["3"] = new() { ContentId = "C", OperationId = "add", AttemptedAt = DateTimeOffset.UtcNow, ExistingItemIds = ["old"] };
+        log.StatusUpdates["0"] = "posted";
+        log.PendingStatusUpdates["1"] = new() { OperationId = "send", ProjectId = log.ProjectId };
+        log.TemplateRestorationRequired = true;
+        var original = JsonSerializer.Serialize(log, ImportLogJsonContext.Default.ImportLog);
+        using var connection = OpenDatabase();
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            CREATE TABLE resume_logs (name TEXT PRIMARY KEY NOT NULL, payload TEXT NOT NULL, revision INTEGER NOT NULL);
+            PRAGMA user_version=1;
+            INSERT INTO resume_logs VALUES ('import-log.json', $log, 7), ('project-import-log.json', '{"createdProjectId":"P"}', 9);
+            CREATE TRIGGER interrupt BEFORE UPDATE ON resume_logs BEGIN SELECT RAISE(ABORT, 'interrupted'); END;
+            """;
+        command.Parameters.AddWithValue("$log", original);
+        command.ExecuteNonQuery();
+        command.Parameters.Clear();
+        Assert.Equal(original, ResumeStateStore.ReadSnapshot(directory, ImportLog.FileName, Token)!.Json);
+        command.CommandText = "PRAGMA user_version;";
+        Assert.Equal(1L, command.ExecuteScalar());
+        await Assert.ThrowsAsync<IOException>(() => ImportLog.LoadAsync(directory, Token));
+        Assert.Equal(1L, command.ExecuteScalar());
+        Assert.Equal(original, ResumeStateStore.ReadSnapshot(directory, ImportLog.FileName, Token)!.Json);
+        command.CommandText = "DROP TRIGGER interrupt;";
+        command.ExecuteNonQuery();
+        var restored = await ImportLog.LoadAsync(directory, Token);
+        Assert.Equal(original, JsonSerializer.Serialize(restored!, ImportLogJsonContext.Default.ImportLog));
+        command.CommandText = "PRAGMA user_version;";
+        Assert.Equal(2L, command.ExecuteScalar());
+        Assert.Equal(7, ResumeStateStore.ReadSnapshot(directory, ImportLog.FileName, Token)!.Revision);
+        Assert.Equal(9, ResumeStateStore.ReadSnapshot(directory, ProjectImportLog.FileName, Token)!.Revision);
+        Assert.Equal("P", (await ProjectImportLog.LoadAsync(directory, Token))!.CreatedProjectId);
+    }
+
+    [Fact]
+    public async Task Failed_mapping_commit_retains_shared_draft_evidence_and_retries_atomically()
+    {
+        var log = Log;
+        log.PendingDrafts["0"] = new()
+        {
+            OperationId = "run", Title = "draft", AttemptedAt = DateTimeOffset.UtcNow,
+            AssigneeIds = [], ExistingItemIds = ["before"],
+        };
+        Task SaveAsync() => ResumeStateStore.SaveCheckpointAsync(directory, log,
+            entries => entries.SaveItem(log, "0", "draft-key", "run"), Token);
+        await SaveAsync();
+        log.PendingDrafts.Clear();
+        log.Items["0"] = "created";
+        log.ItemStates["draft-key"] = new() { TargetItemId = "created", TargetContentIdentity = "draft" };
+        using var connection = OpenDatabase();
+        using var command = connection.CreateCommand();
+        command.CommandText = "CREATE TRIGGER interrupt BEFORE UPDATE ON resume_logs BEGIN SELECT RAISE(ABORT, 'interrupted'); END;";
+        command.ExecuteNonQuery();
+        await Assert.ThrowsAsync<IOException>(SaveAsync);
+        var pending = await ImportLog.LoadAsync(directory, Token);
+        Assert.Empty(pending!.Items);
+        Assert.Empty(pending.ItemStates);
+        Assert.Equal("before", Assert.Single(pending.PendingDrafts["0"].ExistingItemIds));
+        Assert.Equal(1, Assert.Single(ResumeStateStore.ReadSnapshots(directory, Token)).Revision);
+        command.CommandText = "DROP TRIGGER interrupt;";
+        command.ExecuteNonQuery();
+        await SaveAsync();
+        var created = await ImportLog.LoadAsync(directory, Token);
+        Assert.Empty(created!.PendingDrafts);
+        Assert.Equal("created", created.Items["0"]);
+        Assert.Equal("created", created.ItemStates["draft-key"].TargetItemId);
+        Assert.Equal(2, Assert.Single(ResumeStateStore.ReadSnapshots(directory, Token)).Revision);
+    }
+
+    [Fact]
     public async Task Migrates_both_legacy_logs_atomically_and_ignores_later_json_edits()
     {
         await File.WriteAllTextAsync(Path.Combine(directory, ImportLog.FileName),
@@ -178,7 +252,10 @@ public sealed class ResumeStateStoreTests : IDisposable
             using var transaction = connection.BeginTransaction();
             using var command = connection.CreateCommand();
             command.Transaction = transaction;
-            command.CommandText = "UPDATE resume_logs SET payload=replace(payload, 'original', 'uncommitted'), revision=99;";
+            command.CommandText = """
+                UPDATE resume_logs SET payload=replace(payload, 'original', 'uncommitted'), revision=99;
+                UPDATE item_entries SET payload=replace(payload, 'x', 'y');
+                """;
             command.ExecuteNonQuery();
             // Capture the on-disk crash image after cache spill, before rollback/connection cleanup.
             // No SQLite calls run between these copies, so the pair represents one interrupted write.
