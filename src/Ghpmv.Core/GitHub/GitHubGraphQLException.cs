@@ -38,6 +38,7 @@ public class GitHubGraphQLException : Exception
 
     /// <summary>A locally defined reason, independent of the untrusted server message.</summary>
     public string? FailureReason { get; init; }
+    internal bool IsRateLimitExhausted => FailureReason == "rate-limit-exhausted";
 
     public string? OperationKind { get; init; }
 

@@ -113,7 +113,7 @@ public class GitHubGraphQLClientTests
 
         Assert.Equal("octocat", login);
         Assert.Equal(4, handler.RequestBodies.Count);
-        Assert.Equal([TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(4)], delays);
+        Assert.Equal([TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(2), TimeSpan.FromMinutes(4)], delays);
         Assert.Equal(3, retryMessages.Count);
         Assert.All(retryMessages, m => Assert.Contains("Secondary rate limit", m, StringComparison.Ordinal));
     }
@@ -364,22 +364,161 @@ public class GitHubGraphQLClientTests
     }
 
     [Fact]
-    public async Task Primary_rate_limit_exhaustion_waits_until_reset()
+    public async Task Primary_rate_limit_exhaustion_waits_before_next_send()
     {
-        var reset = DateTimeOffset.UtcNow.AddSeconds(30).ToUnixTimeSeconds();
+        var reset = DateTimeOffset.UnixEpoch.AddSeconds(30).ToUnixTimeSeconds();
         var response = JsonResponse(HttpStatusCode.OK, ViewerData);
         response.Headers.Add("X-RateLimit-Remaining", "0");
         response.Headers.Add("X-RateLimit-Reset", reset.ToString(System.Globalization.CultureInfo.InvariantCulture));
 
-        using var handler = new StubHandler(response);
+        using var handler = new StubHandler(response, JsonResponse(HttpStatusCode.OK, ViewerData));
         var delays = new List<TimeSpan>();
-        using var client = CreateClient(handler, delays);
+        using var client = new GitHubGraphQLClient("token", null, handler, (delay, _) =>
+        {
+            Assert.Single(handler.RequestBodies);
+            delays.Add(delay);
+            return Task.CompletedTask;
+        }) { Clock = new FixedClock() };
 
         var login = await client.GetViewerLoginAsync(TestContext.Current.CancellationToken);
 
         Assert.Equal("octocat", login);
-        var delay = Assert.Single(delays);
-        Assert.InRange(delay, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(30));
+        Assert.Empty(delays);
+        await client.GetViewerLoginAsync(TestContext.Current.CancellationToken);
+        Assert.Equal(TimeSpan.FromSeconds(30), Assert.Single(delays));
+    }
+
+    private sealed class FixedClock : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() => DateTimeOffset.UnixEpoch;
+    }
+
+    [Fact]
+    public async Task Repeated_retry_after_is_bounded_and_increases_even_when_header_is_constant()
+    {
+        using var handler = new StubHandler([.. Enumerable.Range(0, 6).Select(_ =>
+        {
+            var response = JsonResponse(HttpStatusCode.Forbidden, """{"message":"rate limited"}""");
+            response.Headers.Add("Retry-After", "7");
+            return response;
+        })]);
+        var delays = new List<TimeSpan>();
+        using var client = CreateClient(handler, delays);
+        var error = await Assert.ThrowsAsync<GitHubGraphQLException>(
+            () => client.GetViewerLoginAsync(TestContext.Current.CancellationToken));
+        Assert.Equal(5, error.RetryCount);
+        Assert.Equal(HttpStatusCode.Forbidden, error.StatusCode);
+        Assert.Equal([7d, 14, 28, 56, 112], delays.Select(delay => delay.TotalSeconds));
+    }
+
+    [Theory]
+    [InlineData("0")]
+    [InlineData("invalid")]
+    [InlineData("Thu, 01 Jan 1970 00:00:00 GMT")]
+    public async Task Unusable_retry_after_on_429_never_causes_immediate_replay(string header)
+    {
+        var response = JsonResponse(HttpStatusCode.TooManyRequests, "{}");
+        response.Headers.Date = DateTimeOffset.UnixEpoch;
+        response.Headers.TryAddWithoutValidation("Retry-After", header);
+        using var handler = new StubHandler(response, JsonResponse(HttpStatusCode.OK, ViewerData));
+        var delays = new List<TimeSpan>();
+        using var client = CreateClient(handler, delays);
+        await client.GetViewerLoginAsync(TestContext.Current.CancellationToken);
+        Assert.Equal(TimeSpan.FromMinutes(1), Assert.Single(delays));
+    }
+
+    [Fact]
+    public async Task Successful_create_is_not_lost_when_next_send_exceeds_wait_budget()
+    {
+        var response = JsonResponse(HttpStatusCode.OK, """{"data":{"createThing":{"id":"created"}}}""");
+        response.Headers.Add("X-RateLimit-Remaining", "0");
+        response.Headers.Add("X-RateLimit-Reset", "99999999999999999999999");
+        using var handler = new StubHandler(response);
+        var delays = new List<TimeSpan>();
+        using var client = CreateClient(handler, delays);
+        var result = await client.MutationAsync("createThing", "mutation { createThing { id } }",
+            requiredResultPath: "id", cancellationToken: TestContext.Current.CancellationToken);
+        Assert.Equal("created", result.GetProperty("createThing").GetProperty("id").GetString());
+        var error = await Assert.ThrowsAsync<GitHubGraphQLException>(
+            () => client.GetViewerLoginAsync(TestContext.Current.CancellationToken));
+        Assert.Null(error.RequestAttempt);
+        Assert.Equal("rate-limit-exhausted", error.FailureReason);
+        Assert.Single(handler.RequestBodies);
+        Assert.Empty(delays);
+    }
+
+    [Fact]
+    public async Task Graphql_rate_error_honors_later_of_reset_and_http_date_using_server_clock()
+    {
+        var response = JsonResponse(HttpStatusCode.OK, """{"data":null,"errors":[{"type":"RATE_LIMITED"}]}""");
+        response.Headers.Date = DateTimeOffset.UnixEpoch;
+        response.Headers.Add("Retry-After", "Thu, 01 Jan 1970 00:00:20 GMT");
+        response.Headers.Add("X-RateLimit-Remaining", "0");
+        response.Headers.Add("X-RateLimit-Reset", "35");
+        using var handler = new StubHandler(response, JsonResponse(HttpStatusCode.OK, ViewerData));
+        var delays = new List<TimeSpan>();
+        using var client = CreateClient(handler, delays);
+        Assert.Equal("octocat", await client.GetViewerLoginAsync(TestContext.Current.CancellationToken));
+        Assert.Equal(TimeSpan.FromSeconds(35), Assert.Single(delays));
+    }
+
+    [Fact]
+    public async Task Rate_wait_budget_spans_http_and_graphql_errors()
+    {
+        const string error = """{"errors":[{"type":"RATE_LIMITED","message":"secret"}]}""";
+        using var handler = new StubHandler(
+            JsonResponse(HttpStatusCode.TooManyRequests, error), JsonResponse(HttpStatusCode.OK, error),
+            JsonResponse(HttpStatusCode.TooManyRequests, error), JsonResponse(HttpStatusCode.OK, error),
+            JsonResponse(HttpStatusCode.TooManyRequests, error), JsonResponse(HttpStatusCode.OK, error));
+        var delays = new List<TimeSpan>();
+        using var client = CreateClient(handler, delays);
+        var exception = await Assert.ThrowsAsync<GitHubGraphQLException>(
+            () => client.GetViewerLoginAsync(TestContext.Current.CancellationToken));
+        Assert.Equal([1d, 2, 4, 8, 16], delays.Select(delay => delay.TotalMinutes));
+        Assert.Equal(6, handler.RequestBodies.Count);
+        Assert.Equal(5, exception.RetryCount);
+        Assert.Equal("RATE_LIMITED", exception.ErrorType);
+        Assert.Equal("rate-limit-exhausted", exception.FailureReason);
+        Assert.NotNull(exception.RequestAttempt);
+        Assert.DoesNotContain("secret", exception.Message, StringComparison.Ordinal);
+        var summary = Ghpmv.Cli.ImportFailureDiagnostics.FormatExceptionForReport(exception);
+        Assert.Contains("5 waits or 65 minutes", summary, StringComparison.Ordinal);
+        Assert.DoesNotContain("secret", summary, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.OK, """{"data":{"createThing":{"id":"created"}},"errors":[{"type":"RATE_LIMITED"}]}""")]
+    [InlineData(HttpStatusCode.OK, """{"errors":[{"type":"RATE_LIMITED"},{"type":"INTERNAL"}]}""")]
+    [InlineData(HttpStatusCode.TooManyRequests, """{"data":{"createThing":{"id":"created"}}}""")]
+    [InlineData(HttpStatusCode.ServiceUnavailable, """{"message":"secondary rate limit"}""")]
+    public async Task Rate_headers_never_replay_uncertain_creates(HttpStatusCode status, string body)
+    {
+        var response = JsonResponse(status, body);
+        response.Headers.Add("Retry-After", "30");
+        using var handler = new StubHandler(response);
+        var delays = new List<TimeSpan>();
+        using var client = CreateClient(handler, delays);
+        await Assert.ThrowsAsync<AmbiguousMutationResultException>(() => client.MutationAsync(
+            "createThing", "mutation { createThing { id } }", requiredResultPath: "id",
+            cancellationToken: TestContext.Current.CancellationToken));
+        Assert.Single(handler.RequestBodies);
+        Assert.Empty(delays);
+    }
+
+    [Fact]
+    public async Task Cancellation_during_rate_wait_does_not_send_again()
+    {
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        using var handler = new StubHandler(JsonResponse(HttpStatusCode.OK,
+            """{"errors":[{"message":"You have exceeded a secondary rate limit."}]}"""));
+        using var client = new GitHubGraphQLClient("token", null, handler, (_, token) =>
+        {
+            cts.Cancel();
+            return Task.FromCanceled(token);
+        });
+        var exception = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => client.GetViewerLoginAsync(cts.Token));
+        Assert.Equal(cts.Token, exception.CancellationToken);
+        Assert.Single(handler.RequestBodies);
     }
 
     [Fact]

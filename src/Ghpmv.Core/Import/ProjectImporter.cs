@@ -2010,7 +2010,7 @@ public sealed class ProjectImporter
                     resolution.Source.Slug,
                     resolution.TargetSlug!));
             }
-            catch (GitHubGraphQLException exception) when (IsPermissionFailure(exception))
+            catch (GitHubGraphQLException exception) when (!exception.IsRateLimitExhausted && IsPermissionFailure(exception))
             {
                 var failure = exception.ErrorType is null
                     ? "GitHub GraphQL request failed"
@@ -2185,7 +2185,7 @@ public sealed class ProjectImporter
                     cancellationToken: cancellationToken).ConfigureAwait(false);
                 OnProgress?.Invoke($"Linked repository '{mapped}'.");
             }
-            catch (GitHubGraphQLException exception)
+            catch (GitHubGraphQLException exception) when (!exception.IsRateLimitExhausted)
             {
                 Warn($"could not link repository '{mapped}': {MigrationDiagnostics.Failure(exception)}");
             }
@@ -2663,7 +2663,7 @@ public sealed class ProjectImporter
                 requiredResultPath: "projectV2Field.id",
                 cancellationToken: cancellationToken).ConfigureAwait(false);
         }
-        catch (GitHubGraphQLException exception) when (field.DataType == "ITERATION")
+        catch (GitHubGraphQLException exception) when (!exception.IsRateLimitExhausted && field.DataType == "ITERATION")
         {
             var configuration = field.IterationConfiguration;
             exception.InputValidation = string.Create(CultureInfo.InvariantCulture,

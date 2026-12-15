@@ -14,16 +14,21 @@ public sealed class GitHubRestClient : IDisposable
     private readonly ConditionalWeakTable<HttpResponseMessage, ApiRequestAttempt> _attempts = new();
 
     private readonly HttpClient _httpClient;
+    private readonly RateLimitGate _gate = new();
+    private readonly Func<TimeSpan, CancellationToken, Task> _delayAsync;
+    internal TimeProvider Clock { get; init; } = TimeProvider.System;
+    public Action<string>? OnRetry { get; set; }
 
     public GitHubRestClient(string token, Uri? baseUri = null)
         : this(token, baseUri, new HttpClientHandler())
     {
     }
 
-    internal GitHubRestClient(string token, Uri? baseUri, HttpMessageHandler handler)
+    internal GitHubRestClient(string token, Uri? baseUri, HttpMessageHandler handler, Func<TimeSpan, CancellationToken, Task>? delayAsync = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(token);
         ArgumentNullException.ThrowIfNull(handler);
+        _delayAsync = delayAsync ?? Task.Delay;
         _httpClient = new HttpClient(handler) { BaseAddress = EnsureTrailingSlash(baseUri ?? DefaultBaseUri) };
         _httpClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
         _httpClient.DefaultRequestHeaders.UserAgent.ParseAdd("ghpmv");
@@ -70,8 +75,7 @@ public sealed class GitHubRestClient : IDisposable
 
     public async Task<JsonElement?> GetAsync(string path, CancellationToken cancellationToken = default)
     {
-        using var request = new HttpRequestMessage(HttpMethod.Get, path);
-        using var response = await SendAsync(request, ApiOperation.RestGet, cancellationToken).ConfigureAwait(false);
+        using var response = await SendAsync(HttpMethod.Get, path, null, ApiOperation.RestGet, cancellationToken).ConfigureAwait(false);
         if (response.StatusCode == HttpStatusCode.NotFound)
         {
             await CaptureFailureAsync(response, ApiOperation.RestGet, cancellationToken).ConfigureAwait(false);
@@ -83,15 +87,13 @@ public sealed class GitHubRestClient : IDisposable
 
     public async Task<JsonElement> PostAsync(string path, object body, CancellationToken cancellationToken = default)
     {
-        using var request = new HttpRequestMessage(HttpMethod.Post, path) { Content = CreateJsonContent(body) };
-        using var response = await SendAsync(request, ApiOperation.RestPost, cancellationToken).ConfigureAwait(false);
+        using var response = await SendAsync(HttpMethod.Post, path, JsonSerializer.Serialize(body), ApiOperation.RestPost, cancellationToken).ConfigureAwait(false);
         return await ReadJsonAsync(response, ApiOperation.RestPost, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<JsonElement> PutAsync(string path, object body, CancellationToken cancellationToken = default)
     {
-        using var request = new HttpRequestMessage(HttpMethod.Put, path) { Content = CreateJsonContent(body) };
-        using var response = await SendAsync(request, ApiOperation.RestPut, cancellationToken).ConfigureAwait(false);
+        using var response = await SendAsync(HttpMethod.Put, path, JsonSerializer.Serialize(body), ApiOperation.RestPut, cancellationToken).ConfigureAwait(false);
         return await ReadJsonAsync(response, ApiOperation.RestPut, cancellationToken).ConfigureAwait(false);
     }
 
@@ -99,12 +101,7 @@ public sealed class GitHubRestClient : IDisposable
         string path,
         CancellationToken cancellationToken = default)
     {
-        using var request = new HttpRequestMessage(HttpMethod.Post, path)
-        {
-            Content = new StringContent("{}", Encoding.UTF8, "application/json"),
-        };
-        request.Headers.TryAddWithoutValidation("X-GitHub-Api-Version", "2026-03-10");
-        using var response = await SendAsync(request, ApiOperation.RestValidationProbe, cancellationToken).ConfigureAwait(false);
+        using var response = await SendAsync(HttpMethod.Post, path, "{}", ApiOperation.RestValidationProbe, cancellationToken).ConfigureAwait(false);
         var text = await ReadBodyAsync(response, ApiOperation.RestValidationProbe, cancellationToken).ConfigureAwait(false);
         CaptureFailure(response, ApiOperation.RestValidationProbe, text);
         response.Headers.TryGetValues("X-Accepted-GitHub-Permissions", out var acceptedPermissions);
@@ -124,8 +121,7 @@ public sealed class GitHubRestClient : IDisposable
 
     public async Task DeleteAsync(string path, CancellationToken cancellationToken = default)
     {
-        using var request = new HttpRequestMessage(HttpMethod.Delete, path);
-        using var response = await SendAsync(request, ApiOperation.RestDelete, cancellationToken).ConfigureAwait(false);
+        using var response = await SendAsync(HttpMethod.Delete, path, null, ApiOperation.RestDelete, cancellationToken).ConfigureAwait(false);
         if (response.StatusCode == HttpStatusCode.NotFound)
         {
             await CaptureFailureAsync(response, ApiOperation.RestDelete, cancellationToken).ConfigureAwait(false);
@@ -137,12 +133,81 @@ public sealed class GitHubRestClient : IDisposable
 
     public void Dispose() => _httpClient.Dispose();
 
-    private static StringContent CreateJsonContent(object body)
-        => new(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json");
-
-    private async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, ApiOperation operation, CancellationToken cancellationToken)
+    private async Task<HttpResponseMessage> SendAsync(HttpMethod method, string path, string? payload,
+        ApiOperation operation, CancellationToken cancellationToken)
     {
-        var attempt = DiagnosticSession.BeginAttempt();
+        var budget = new RateLimitBudget(_gate, Clock, OnRetry, _delayAsync, cancellationToken);
+        for (var retries = 0; ; retries++)
+        {
+            if (await budget.BeforeSendAsync().ConfigureAwait(false) is { } stopped)
+            {
+                var failure = new HttpRequestException(stopped);
+                Failures.Add(failure, new(operation.ToString(), null, retries, "rate-limit-exhausted"));
+                throw failure;
+            }
+            cancellationToken.ThrowIfCancellationRequested();
+            using var request = new HttpRequestMessage(method, path);
+            if (payload is not null)
+            {
+                request.Content = new StringContent(payload, Encoding.UTF8, "application/json");
+            }
+            if (operation == ApiOperation.RestValidationProbe)
+            {
+                request.Headers.TryAddWithoutValidation("X-GitHub-Api-Version", "2026-03-10");
+            }
+
+            var attempt = DiagnosticSession.BeginAttempt(retries);
+            var response = await SendOnceAsync(request, operation, attempt, cancellationToken).ConfigureAwait(false);
+            try
+            {
+                var now = Clock.GetUtcNow();
+                var headers = RateLimitHeaders.Read(response, now);
+                if (response.StatusCode is not (HttpStatusCode.Forbidden or HttpStatusCode.TooManyRequests))
+                {
+                    _gate.Observe(headers, now);
+                    return response;
+                }
+
+                var text = await ReadBodyAsync(response, operation, cancellationToken).ConfigureAwait(false);
+                if (!headers.IsRejection(response.StatusCode, text)
+                    || (operation == ApiOperation.RestPost && !IsPostRejection(text)))
+                {
+                    return response;
+                }
+                CaptureFailure(response, operation, text);
+                if (await budget.RetryAsync(headers).ConfigureAwait(false) is { } stop)
+                {
+                    throw Failure(stop, operation, response.StatusCode, GetRequestId(response), "rate-limit-exhausted", attempt);
+                }
+            }
+            catch (Exception exception)
+            {
+                response.Dispose();
+                ApiDiagnosticSession.Attach(exception, attempt);
+                throw;
+            }
+            response.Dispose();
+        }
+    }
+
+    private static bool IsPostRejection(string body)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(body);
+            var root = document.RootElement;
+            return GraphQLDiagnosticSanitizer.GetString(root, "message") is not null
+                && !root.TryGetProperty("id", out _) && !root.TryGetProperty("data", out _);
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+
+    private async Task<HttpResponseMessage> SendOnceAsync(HttpRequestMessage request, ApiOperation operation,
+        ApiRequestAttempt attempt, CancellationToken cancellationToken)
+    {
         try
         {
             var response = await _httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
@@ -179,7 +244,7 @@ public sealed class GitHubRestClient : IDisposable
         var exception = new HttpRequestException(
             $"{message} (runId {attempt.RunId}, attemptId {attempt.AttemptId}, sensitiveResponseCapture {attempt.SensitiveResponseCapture})",
             null, statusCode);
-        Failures.Add(exception, new(operation.ToString(), GraphQLDiagnosticSanitizer.RequestId(requestId), 0, failureReason)
+        Failures.Add(exception, new(operation.ToString(), GraphQLDiagnosticSanitizer.RequestId(requestId), attempt.RetryCount, failureReason)
         {
             RequestAttempt = attempt,
             StatusCode = statusCode,
@@ -194,7 +259,7 @@ public sealed class GitHubRestClient : IDisposable
             message += $" (runId {correlation.RunId}, attemptId {correlation.AttemptId}, sensitiveResponseCapture {correlation.SensitiveResponseCapture})";
         }
         var exception = new InvalidOperationException(message);
-        Failures.Add(exception, new(ApiOperation.RestValidationProbe.ToString(), response.RequestId, 0, "validation-probe-failure")
+        Failures.Add(exception, new(ApiOperation.RestValidationProbe.ToString(), response.RequestId, response.RequestAttempt?.RetryCount ?? 0, "validation-probe-failure")
         {
             RequestAttempt = response.RequestAttempt,
             StatusCode = response.StatusCode,
@@ -206,8 +271,8 @@ public sealed class GitHubRestClient : IDisposable
     {
         if (!response.IsSuccessStatusCode)
         {
-            SensitiveDiagnostics?.Record(operation, response.StatusCode, GetRequestId(response), 0, body,
-                _attempts.GetValue(response, _ => throw new InvalidOperationException()));
+            var attempt = _attempts.GetValue(response, _ => throw new InvalidOperationException());
+            SensitiveDiagnostics?.Record(operation, response.StatusCode, GetRequestId(response), attempt.RetryCount, body, attempt);
         }
     }
 
@@ -250,7 +315,7 @@ public sealed class GitHubRestClient : IDisposable
         {
             CaptureFailure(response, operation, text);
             throw Failure(
-                $"GitHub REST error {(int)response.StatusCode} (operation {operation}, request ID {GetRequestId(response) ?? "unavailable"}, retries 0).",
+                $"GitHub REST error {(int)response.StatusCode} (operation {operation}, request ID {GetRequestId(response) ?? "unavailable"}, retries {attempt.RetryCount}).",
                 operation,
                 response.StatusCode,
                 GetRequestId(response),
