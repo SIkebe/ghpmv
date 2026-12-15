@@ -89,6 +89,7 @@ public sealed class ItemImporter
         var skipped = 0;
         string? draftCreatorId = null;
         string[]? initialDraftIds = null;
+        string? baselineId = null;
 
         for (var index = 0; index < items.Count; index++)
         {
@@ -99,6 +100,9 @@ public sealed class ItemImporter
             try
             {
                 var key = item.Position.ToString(CultureInfo.InvariantCulture);
+                Task SaveItemAsync(CancellationToken token) =>
+                    ResumeStateStore.SaveCheckpointAsync(logDirectory, log,
+                        entries => entries.SaveItem(log, key, stateKey, baselineId), token);
                 var label = DescribeItem(item);
                 var prefix = string.Create(CultureInfo.InvariantCulture, $"[{index + 1}/{total}]");
                 IReadOnlyList<string>? draftAssigneeIds = null;
@@ -189,7 +193,8 @@ public sealed class ItemImporter
                                 ExistingItemIds = initialDraftIds,
                             };
                             log.PendingDrafts[key] = pendingDraft;
-                            await log.SaveAsync(logDirectory, cancellationToken).ConfigureAwait(false);
+                            baselineId ??= pendingDraft.OperationId;
+                            await SaveItemAsync(cancellationToken).ConfigureAwait(false);
                         }
                     }
 
@@ -223,7 +228,7 @@ public sealed class ItemImporter
                     }
                     log.PendingDrafts.Remove(key);
                     log.PendingContents.Remove(key);
-                    await log.SaveAsync(logDirectory, cancellationToken).ConfigureAwait(false);
+                    await SaveItemAsync(cancellationToken).ConfigureAwait(false);
 
                     using var targetItemScope = MigrationDiagnostics.ForItem(item, itemId,
                         item.Repository is { } sourceRepository ? RepositoryMapping.GetValueOrDefault(sourceRepository) : null, "replay-item-fields");
@@ -250,7 +255,7 @@ public sealed class ItemImporter
                             itemState.ArchiveErrorContext = null;
                         }
 
-                        await log.SaveAsync(logDirectory, cancellationToken).ConfigureAwait(false);
+                        await log.SaveStateAsync(logDirectory, stateKey, cancellationToken).ConfigureAwait(false);
                     }
 
                     itemState.FieldValuesApplied = await ApplyFieldValuesAsync(
@@ -266,11 +271,12 @@ public sealed class ItemImporter
                     itemState.FieldValuesError = itemState.FieldValuesApplied
                         ? null
                         : "One or more field values could not be applied; resume will retry this stage.";
-                    await log.SaveAsync(logDirectory, cancellationToken).ConfigureAwait(false);
+                    await log.SaveStateAsync(logDirectory, stateKey, cancellationToken).ConfigureAwait(false);
                     if (temporarilyUnarchived)
                     {
                         await RestoreTemporaryArchiveAsync(
                             target.ProjectId,
+                            stateKey,
                             itemState,
                             log,
                             logDirectory,
@@ -300,6 +306,7 @@ public sealed class ItemImporter
                         {
                             await RestoreTemporaryArchiveAsync(
                                 target.ProjectId,
+                                stateKey,
                                 completedState,
                                 log,
                                 logDirectory,
@@ -318,7 +325,7 @@ public sealed class ItemImporter
                                 exception,
                                 restoreException);
                             await ResumeStateStore.PersistFailureAsync(combined,
-                                () => log.SaveAsync(logDirectory, CancellationToken.None)).ConfigureAwait(false);
+                                () => SaveItemAsync(CancellationToken.None)).ConfigureAwait(false);
                             throw combined;
                         }
                     }
@@ -327,14 +334,14 @@ public sealed class ItemImporter
                         && (log.PendingDrafts.Remove(key) | log.PendingContents.Remove(key)))
                     {
                         await ResumeStateStore.PersistFailureAsync(exception,
-                            () => log.SaveAsync(logDirectory, CancellationToken.None)).ConfigureAwait(false);
+                            () => SaveItemAsync(CancellationToken.None)).ConfigureAwait(false);
                     }
                     else if (log.ItemStates.TryGetValue(stateKey, out var itemState))
                     {
                         itemState.FieldValuesError = MigrationDiagnostics.Failure(exception);
                         itemState.FieldValuesErrorContext = MigrationDiagnostics.Get(exception);
                         await ResumeStateStore.PersistFailureAsync(exception,
-                            () => log.SaveAsync(logDirectory, CancellationToken.None)).ConfigureAwait(false);
+                            () => SaveItemAsync(CancellationToken.None)).ConfigureAwait(false);
                     }
 
                     throw;
@@ -509,7 +516,8 @@ public sealed class ItemImporter
             ExistingItemIds = [.. existingIds],
         };
         log.PendingContents[key] = pending;
-        await log.SaveAsync(logDirectory, cancellationToken).ConfigureAwait(false);
+        await ResumeStateStore.SaveCheckpointAsync(logDirectory, log,
+            entries => entries.SaveItem(log, key, BuildItemStateKey(item)), cancellationToken).ConfigureAwait(false);
 
         var data = await _client.MutationAsync(
             "addProjectV2ItemById",
@@ -1269,21 +1277,21 @@ public sealed class ItemImporter
                     state.PositionApplied = true;
                     state.PositionError = null;
                     state.PositionErrorContext = null;
-                    await log.SaveAsync(logDirectory, cancellationToken).ConfigureAwait(false);
+                    await log.SaveStateAsync(logDirectory, stateKey, cancellationToken).ConfigureAwait(false);
                 }
                 catch (Exception exception)
                 {
                     state.PositionError = MigrationDiagnostics.Failure(exception);
                     state.PositionErrorContext = MigrationDiagnostics.Get(exception);
                     await ResumeStateStore.PersistFailureAsync(exception,
-                        () => log.SaveAsync(logDirectory, CancellationToken.None)).ConfigureAwait(false);
+                        () => log.SaveStateAsync(logDirectory, stateKey, CancellationToken.None)).ConfigureAwait(false);
                     throw;
                 }
             }
             else if (item.IsArchived && !state.PositionApplied)
             {
                 state.PositionApplied = true;
-                await log.SaveAsync(logDirectory, cancellationToken).ConfigureAwait(false);
+                await log.SaveStateAsync(logDirectory, stateKey, cancellationToken).ConfigureAwait(false);
             }
 
             if (!item.IsArchived)
@@ -1317,7 +1325,7 @@ public sealed class ItemImporter
                 state.ArchiveApplied = true;
                 state.ArchiveError = null;
                 state.ArchiveErrorContext = null;
-                await log.SaveAsync(logDirectory, cancellationToken).ConfigureAwait(false);
+                await log.SaveStateAsync(logDirectory, stateKey, cancellationToken).ConfigureAwait(false);
                 continue;
             }
 
@@ -1336,7 +1344,7 @@ public sealed class ItemImporter
                 state.ArchiveApplied = true;
                 state.ArchiveError = null;
                 state.ArchiveErrorContext = null;
-                await log.SaveAsync(logDirectory, cancellationToken).ConfigureAwait(false);
+                await log.SaveStateAsync(logDirectory, stateKey, cancellationToken).ConfigureAwait(false);
             }
             catch (GitHubGraphQLException exception)
             {
@@ -1345,14 +1353,14 @@ public sealed class ItemImporter
                     state.ArchiveApplied = true;
                     state.ArchiveError = null;
                     state.ArchiveErrorContext = null;
-                    await log.SaveAsync(logDirectory, CancellationToken.None).ConfigureAwait(false);
+                    await log.SaveStateAsync(logDirectory, stateKey, CancellationToken.None).ConfigureAwait(false);
                     continue;
                 }
 
                 state.ArchiveError = MigrationDiagnostics.Failure(exception);
                 state.ArchiveErrorContext = MigrationDiagnostics.Get(exception);
                 await ResumeStateStore.PersistFailureAsync(exception,
-                    () => log.SaveAsync(logDirectory, CancellationToken.None)).ConfigureAwait(false);
+                    () => log.SaveStateAsync(logDirectory, stateKey, CancellationToken.None)).ConfigureAwait(false);
                 Warn(warnings, $"{DescribeItem(item)}: could not archive: {MigrationDiagnostics.Failure(exception)}");
             }
         }
@@ -1399,6 +1407,7 @@ public sealed class ItemImporter
 
     private async Task RestoreTemporaryArchiveAsync(
         string projectId,
+        string stateKey,
         ImportItemState state,
         ImportLog log,
         string logDirectory,
@@ -1436,7 +1445,7 @@ public sealed class ItemImporter
         state.ArchiveApplied = true;
         state.ArchiveError = null;
         state.ArchiveErrorContext = null;
-        await log.SaveAsync(logDirectory, cancellationToken).ConfigureAwait(false);
+        await log.SaveStateAsync(logDirectory, stateKey, cancellationToken).ConfigureAwait(false);
     }
 
     private const string ArchiveItemMutation =

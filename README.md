@@ -203,6 +203,8 @@ See [Recovery and resume rules](docs/DIAGNOSTICS.md#recovery-and-resume) for rec
 
 `resume-state.db` in the snapshot directory is the authoritative resume state. Supported legacy `import-log.json` and `project-import-log.json` files are validated and migrated together on first use. Once the database exists, JSON is never used as a fallback. Keep the database with the snapshot and mappings; deleting it can lose pending operations and cause duplicates. Use a local filesystem, not a network share or an actively synchronized folder. Imports sharing a directory are mutually exclusive.
 
+Import automatically upgrades version 1 databases to version 2 in a single transaction, preserving log revisions. Older binaries cannot resume an upgraded database. If you need a pre-upgrade backup, copy the directory while no import is running. Offline `report` can read either version without upgrading it.
+
 ### Logging and diagnostics
 
 Start with stderr and `<snapshot-directory>/import-error.json`: they identify the source, destination, failed element and operation, with sanitized API failure details. **Safe API diagnostics are not anonymous logs**; business names and known IDs remain visible.

@@ -59,14 +59,14 @@ dotnet artifacts/fdd/ghpmv.dll --version
 
 ## 大規模 Item import の性能回帰テスト
 
-`LargeMigrationPerformanceTests` は通常の Core deterministic suite に含まれ、実 GitHub への通信は行いません。1,000 / 5,000 / 10,000 Items の snapshot と、その末尾3件以外が完了済みの実 SQLite resume state を用意します。`ItemImporter.ImportAsync`、`GitHubGraphQLClient`、`ImportLog.SaveAsync` は製品実装を実行し、HTTP handler だけを cursor pagination と作成結果を保持する疑似 API に置き換えます。Issue / Pull request の混在と Draft Issue をそれぞれ検証し、新規作成、位置復元、archive、完了後の再実行、全 target ID と再開状態の永続化を確認します。
+`LargeMigrationPerformanceTests` は通常の Core deterministic suite に含まれ、実 GitHub への通信は行いません。1,000 / 5,000 / 10,000 Items の snapshot と、その末尾3件以外が完了済みの実 SQLite resume state を用意します。`ItemImporter.ImportAsync`、`GitHubGraphQLClient`、`ResumeStateStore` は製品実装を実行し、HTTP handler だけを cursor pagination と作成結果を保持する疑似 API に置き換えます。Issue / Pull request の混在と Draft Issue をそれぞれ検証し、新規作成、位置復元、archive、完了後の再実行、全 target ID と再開状態の永続化を確認します。
 
 | 測定値 | 末尾3件の処理予算 |
 |---|---|
 | target 一覧の API requests | Draft Issue は最大 `ceil(N / 100)`、返却 nodes は最大 `N`。Issue / Pull request は content ごとの membership lookup だけで最大 `3`、返却 nodes は最大 `3`。 |
 | API requests 全体 | 一覧 requests に加え、最大 `3 × 4`。 |
 | SQLite checkpoints | 最大 `3 × 5`。fixture 作成時の保存は除外。 |
-| SQLite logical payload bytes | 最大 `3 × 5 × N × 1,024` bytes。test 用 trigger で commit された INSERT / UPDATE の UTF-8 payload 長を累計。 |
+| SQLite logical payload bytes | N にかかわらず最大 `3 × 5 × 1,024` bytes。trigger で `resume_logs` の Item header と `item_entries`、`draft_baselines` のキー・payload を累計。後者2テーブルの DELETE も旧行のサイズを加算。 |
 | 完了後の再実行 | 追加 API requests と SQLite writes がともに0。 |
 
 これらは増加を検出する上限であり、現在の全件走査や全ログ保存を必要な動作として要求するものではありません。走査・checkpoint・payload が減る最適化は通過します。API request / nodes の超過は handler 内でも打ち切り、退行時に CI の処理量が膨張することを防ぎます。成功時にもテスト出力へ requests、pages、nodes、checkpoints、logical payload bytes を記録します。
@@ -75,7 +75,9 @@ dotnet artifacts/fdd/ghpmv.dll --version
 dotnet test --project tests\Ghpmv.Core.Tests\Ghpmv.Core.Tests.csproj -c Release -- --filter-method "*LargeMigrationPerformanceTests*" --output Detailed
 ```
 
-大規模ケースの測定値は末尾3件の処理量であり、N 件の新規移行全体の実測値ではありません。空の target に Draft Issue 101件を新規作成するケースでは、一覧取得が1回で API requests が `2 × N + 2` 以下であることを確認します。応答消失時の再照合には追加の走査が必要です。`Entirely_new_issue_import_has_linear_remote_work` は空の target へ 100 / 200 / 400 Issues をすべて新規 import し、membership lookup は最大 `N`、target 一覧 nodes は0、API requests 全体は最大 `4 × N` であることを確認します。Item ごとに target 全体を走査すると返却 nodes が `0 + 1 + … + (N - 1)` となり、この上限を超えます。ただし、token が読めない Project membership が `null` として返った Issue / Pull request は、その lookup だけ target 全体を走査します。SQLite への全ログ保存による累積処理量は依然として二次的に増え得ます。field values、assignee 解決、失敗・pending recovery、browser、ネットワーク遅延、rate limit、実行時間、allocation / CPU、SQLite journal / page の物理書込量は測定対象外です。pending recovery は `ItemImporterResumeTests` と `ItemImporterTargetLookupTests` が別途検証します。SQLite schema / 保存形式を変更するときは test 用 trigger による計測も更新してください。
+新規 Import では 100 / 200 / 400 Issues の累積書き込みを `4,096 × N` bytes 以下、membership lookup を最大 `N`、target 一覧 nodes を0、API requests 全体を最大 `4 × N` に制限します。token が読めない Project membership が `null` として返った場合は、その lookup だけ target 全体を走査します。Draft Issue 101件と既存 Draft B 件（0 / 100）では一覧取得と baseline 保存が各1回、API requests が `2 × N + 2` 以下、累積書き込みが `4,096 × N + 32 × B` bytes 以下であることを確認します。
+
+上限はこの fixture のデータ長を前提とします。field values、assignee 解決、失敗・pending recovery、browser、ネットワーク遅延、rate limit、実行時間、allocation / CPU、SQLite journal / page の物理書込量は測定対象外です。pending recovery は `ItemImporterResumeTests` と `ItemImporterTargetLookupTests`、旧 DB 移行と rollback は `ResumeStateStoreTests` が検証します。SQLite schema / 保存形式を変更するときは test 用 trigger による計測も更新してください。
 
 ## 環境変数が必要なテスト
 
