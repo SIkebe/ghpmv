@@ -967,6 +967,15 @@ public class ItemImporterResumeTests
                     : Json("""{"data":null,"errors":[{"type":"NOT_FOUND","message":"User not found"}]}""");
             }
 
+            if (query.Contains("projectItems(first: 100", StringComparison.Ordinal))
+            {
+                Assert.False(draft);
+                Assert.Contains("includeArchived: true", query, StringComparison.Ordinal);
+                return Resume
+                    ? Json("""{"data":{"node":{"projectItems":{"nodes":[{"id":"PVTI_new","project":{"id":"PVT_project"}}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}""")
+                    : Json("""{"data":{"node":{"projectItems":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}""");
+            }
+
             if (query.Contains("items(first: 100", StringComparison.Ordinal))
             {
                 if (!Resume)
@@ -1062,9 +1071,9 @@ public class ItemImporterResumeTests
                 return Json("""{"data":{"repository":{"issueOrPullRequest":{"id":"I_content"}}}}""");
             }
 
-            if (query.Contains("items(first: 100", StringComparison.Ordinal))
+            if (query.Contains("projectItems(first: 100", StringComparison.Ordinal))
             {
-                return Json("""{"data":{"node":{"items":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}""");
+                return Json("""{"data":{"node":{"projectItems":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}""");
             }
 
             if (query.Contains("addProjectV2ItemById", StringComparison.Ordinal))

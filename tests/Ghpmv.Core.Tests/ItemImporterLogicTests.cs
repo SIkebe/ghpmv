@@ -66,7 +66,7 @@ public class ItemImporterLogicTests
         {
             using var handler = new StubHandler(
                 """{"data":{"repository":{"issueOrPullRequest":{"id":"I_target"}}}}""",
-                """{"data":{"node":{"items":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}""",
+                """{"data":{"node":{"projectItems":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}""",
                 """{"data":{"addProjectV2ItemById":{"item":{"id":"PVTI_target"}}}}""",
                 """{"data":{"repository":{"issueOrPullRequest":{"id":"I_target"}}}}""",
                 """{"data":{"setIssueFieldValue":{"issue":{"id":"I_target"}}}}""",
@@ -208,7 +208,7 @@ public class ItemImporterLogicTests
         {
             using var handler = new StubHandler(
                 """{"data":{"repository":{"issueOrPullRequest":{"id":"I_target"}}}}""",
-                """{"data":{"node":{"items":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}""",
+                """{"data":{"node":{"projectItems":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}""",
                 """{"data":{"addProjectV2ItemById":{"item":{"id":"PVTI_target"}}}}""",
                 """{"data":{"updateProjectV2ItemFieldValue":{"projectV2Item":{"id":"PVTI_target"}}}}""",
                 """{"data":{"updateProjectV2ItemPosition":{"clientMutationId":"positioned"}}}""");

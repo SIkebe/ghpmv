@@ -374,6 +374,10 @@ Do not blindly copy the suggested ID from an untrusted resume directory, use a b
 | Linking a Project and Issue Field | Idempotent; resend with the recorded client mutation ID and clear pending only after confirmed success. Stop if the target differs from the record |
 | Creating Status Updates | Stricter: consider complete only after the returned target ID is committed to `resume-state.db`. Do not infer and adopt an existing update by body, status, or date |
 
+### Issue and pull request recovery
+
+Issue and pull request creation avoids a full target Item scan per created Item: the baseline and resume lookup read only the content's own Project memberships (`projectItems`, including archived Items) and keep those in the target Project; every page is read on each lookup. Both supported hosts, github.com and GHE.com, provide `projectItems(includeArchived:)` on Issues and pull requests, so there is no host-level full-scan fallback. GitHub can return `null` for memberships the token cannot read; because such an entry could belong to the target Project, that lookup alone scans the target Project instead (all pages, including archived Items). Any lookup failure, including permission errors, stops the import before the create mutation.
+
 ### Draft Issue recovery
 
 Before the first new Draft in each run, ghpmv reads the target viewer's node ID and scans the target once, including archived Items. Each pending create records `creatorId` and the initial Draft Item IDs not already in the import log. Even if an existing Draft is edited to match the imported text later, its ID remains excluded. The initial listing must be complete and visible to the caller.

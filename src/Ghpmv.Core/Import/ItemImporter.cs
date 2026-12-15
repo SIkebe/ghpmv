@@ -695,6 +695,60 @@ public sealed class ItemImporter
         CancellationToken cancellationToken)
     {
         var ids = new List<string>();
+        // A fresh content-scoped baseline observes external changes without enumerating
+        // every target item. Keep archived memberships for pending-operation recovery.
+        await foreach (var node in _client.QueryPaginatedAsync(
+            """
+            query($contentId: ID!, $after: String) {
+              node(id: $contentId) {
+                ... on Issue {
+                  projectItems(first: 100, after: $after, includeArchived: true) {
+                    nodes {
+                      id
+                      project { id }
+                    }
+                    pageInfo { hasNextPage endCursor }
+                  }
+                }
+                ... on PullRequest {
+                  projectItems(first: 100, after: $after, includeArchived: true) {
+                    nodes { id project { id } }
+                    pageInfo { hasNextPage endCursor }
+                  }
+                }
+              }
+            }
+            """,
+            new { contentId },
+            "node.projectItems",
+            cancellationToken: cancellationToken).ConfigureAwait(false))
+        {
+            // GitHub can return null for memberships the token cannot read. Such an entry
+            // could belong to the target Project, so only a target scan gives a complete baseline.
+            if (node.ValueKind != JsonValueKind.Object
+                || !node.TryGetProperty("project", out var project)
+                || project.ValueKind != JsonValueKind.Object)
+            {
+                OnProgress?.Invoke("Some Project memberships of a target Issue or pull request are not readable; scanning the target Project for this item.");
+                return await FindContentItemIdsByProjectAsync(projectId, contentId, cancellationToken).ConfigureAwait(false);
+            }
+
+            if (string.Equals(project.GetProperty("id").GetString(), projectId, StringComparison.Ordinal)
+                && node.GetProperty("id").GetString() is { } id)
+            {
+                ids.Add(id);
+            }
+        }
+
+        return ids;
+    }
+
+    private async Task<IReadOnlyList<string>> FindContentItemIdsByProjectAsync(
+        string projectId,
+        string contentId,
+        CancellationToken cancellationToken)
+    {
+        var ids = new List<string>();
         await foreach (var node in _client.QueryPaginatedAsync(
             """
             query($projectId: ID!, $after: String) {
