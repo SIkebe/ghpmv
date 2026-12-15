@@ -178,6 +178,9 @@ ghpmv import --org target-org --in ./snapshot --project-title "Roadmap (migrated
 
 `--project-number` is mutually exclusive with `--on-conflict` and `--project-title`.
 
+> [!IMPORTANT]
+> From the start of `import` until it finishes (including any interruption and resume), do not create other Draft Issues in the target Project using the same GitHub account, whether through the UI, automation, or another token. ghpmv scans existing Draft IDs once per run. If a create response is lost, it cannot distinguish another identical Draft created by that account from its own. Drafts created by other accounts are excluded using the [recorded creator ID](docs/DIAGNOSTICS.md#draft-issue-recovery).
+
 Existing Iteration fields are merged by exact title. Matching iterations retain their **target IDs** while adopting the snapshot's dates and durations; missing iterations are added, and target-only active/completed iterations are preserved. Default duration and start weekday follow the snapshot. An uncaptured configuration is left unchanged, and an uninitialized snapshot does not clear an initialized target schedule (a warning is reported). Verification still reports target-only iterations as differences from the snapshot.
 
 When a project with the same title already exists, `--on-conflict` controls the entire import:

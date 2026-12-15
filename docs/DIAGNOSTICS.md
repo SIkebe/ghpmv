@@ -374,6 +374,16 @@ Do not blindly copy the suggested ID from an untrusted resume directory, use a b
 | Linking a Project and Issue Field | Idempotent; resend with the recorded client mutation ID and clear pending only after confirmed success. Stop if the target differs from the record |
 | Creating Status Updates | Stricter: consider complete only after the returned target ID is committed to `resume-state.db`. Do not infer and adopt an existing update by body, status, or date |
 
+### Draft Issue recovery
+
+Before the first new Draft in each run, ghpmv reads the target viewer's node ID and scans the target once, including archived Items. Each pending create records `creatorId` and the initial Draft Item IDs not already in the import log. Even if an existing Draft is edited to match the imported text later, its ID remains excluded. The initial listing must be complete and visible to the caller.
+
+After a lost response, ghpmv reads the target afresh and uses the saved baseline, not a new baseline or the account running resume. It excludes already imported IDs and requires one new Draft matching the title, rendered body and original target account ID. This is not the source author in the attribution note. An unknown creator on a new text match stops recovery, as do multiple candidates or no candidate after polling. Pending records from earlier versions lack `creatorId` and retain their previous text and ID checks.
+
+Do not create other Drafts in this Project with the importing account until recovery finishes. GitHub identifies the account, not the tool. An identical Draft created separately by that account could receive the imported fields, position or archive state.
+
+### View recovery and Project resume
+
 Pending View creations are reconciled and their target IDs reserved before any View updates. After all candidates pass validation, their target IDs are persisted as `reconciledViewId` before writes so subsequent resumes do not confuse them with newly created same-name Views. Keep each pending record and its reservation until that target's API settings update succeeds, then remove and save the record. If saving that removal fails, including cancellation, restore the in-memory record and rethrow the original failure so in-process retries retain the reservation. Recorded targets must still match the pending name/layout and be outside its baseline; missing or changed targets do not fall back to another candidate. Other source Views cannot reuse these targets by name or as the default View. Zero, multiple, or overlapping candidates stop the View stage before writes; keep the pending records for inspection. A missing original default View may be recreated without overwriting a reserved candidate.
 
 Cancellation recognized before sending a request is not an ambiguous creation result. A new View operation that fails before sending, including a pending-log save failure, attempts to clear only its own pending record without cancellation. If that cleanup also fails, both exceptions are reported. Cancellation or timeout after sending starts remains ambiguous and keeps the pending record. These rules do not clear pending records from earlier interrupted runs.

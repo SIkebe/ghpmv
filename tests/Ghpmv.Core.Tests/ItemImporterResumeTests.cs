@@ -109,6 +109,12 @@ public class ItemImporterResumeTests
 
             var pending = await ImportLog.LoadAsync(directory, cancellationToken);
             Assert.NotNull(pending);
+            if (draft)
+            {
+                var record = Assert.Single(pending.PendingDrafts).Value;
+                Assert.Equal("U_sender", record.CreatorId);
+                Assert.Equal(["PVTI_before"], record.ExistingItemIds);
+            }
             var operationId = draft
                 ? Assert.Single(pending.PendingDrafts).Value.OperationId
                 : Assert.Single(pending.PendingContents).Value.OperationId;
@@ -126,6 +132,33 @@ public class ItemImporterResumeTests
             Assert.Equal(1, handler.CreateMutationCount);
             Assert.Equal(0, result.Created);
             Assert.Equal(1, result.Resumed);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task Unknown_draft_creator_preserves_pending_without_resending()
+    {
+        var token = TestContext.Current.CancellationToken;
+        var directory = Directory.CreateTempSubdirectory("ghpmv-resume-").FullName;
+        try
+        {
+            using var handler = new ResumeHandler(draft: true, directory) { HideCreator = true };
+            using var client = new GitHubGraphQLClient("token", baseUrl: null, handler, (_, _) => Task.CompletedTask);
+            var snapshot = CreateSnapshot(draft: true, assignedDraft: false);
+            await Assert.ThrowsAsync<AmbiguousMutationResultException>(
+                () => CreateImporter(client).ImportAsync(snapshot, Target, directory, token));
+            handler.Resume = true;
+            var error = await Assert.ThrowsAsync<InvalidOperationException>(
+                () => CreateImporter(client).ImportAsync(snapshot, Target, directory, token));
+            Assert.Contains("Cannot verify the creator", error.Message, StringComparison.Ordinal);
+            var log = await ImportLog.LoadAsync(directory, token);
+            Assert.Equal("U_sender", Assert.Single(log!.PendingDrafts).Value.CreatorId);
+            Assert.Empty(log.Items);
+            Assert.Equal(1, handler.CreateMutationCount);
         }
         finally
         {
@@ -896,6 +929,8 @@ public class ItemImporterResumeTests
     {
         public bool Resume { get; set; }
 
+        public bool HideCreator { get; init; }
+
         public bool FailBeforeMutation { get; init; }
 
         public bool FailDefinitively { get; init; }
@@ -914,6 +949,12 @@ public class ItemImporterResumeTests
             using var document = JsonDocument.Parse(body);
             var query = document.RootElement.GetProperty("query").GetString() ?? string.Empty;
 
+            if (query.Contains("viewer { id }", StringComparison.Ordinal))
+            {
+                Assert.False(Resume);
+                return Json("""{"data":{"viewer":{"id":"U_sender"}}}""");
+            }
+
             if (query.Contains("issueOrPullRequest", StringComparison.Ordinal))
             {
                 return Json("""{"data":{"repository":{"issueOrPullRequest":{"id":"I_content"}}}}""");
@@ -930,12 +971,26 @@ public class ItemImporterResumeTests
             {
                 if (!Resume)
                 {
+                    if (draft)
+                    {
+                        return Json("""{"data":{"node":{"items":{"nodes":[{"id":"PVTI_before","type":"DRAFT_ISSUE"}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}""");
+                    }
                     return Json("""{"data":{"node":{"items":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}""");
                 }
 
-                return draft
-                    ? Json("""{"data":{"node":{"items":{"nodes":[{"id":"PVTI_new","type":"DRAFT_ISSUE","content":{"title":"Draft","body":"Body"}}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}""")
-                    : Json("""{"data":{"node":{"items":{"nodes":[{"id":"PVTI_new","content":{"id":"I_content"}}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}""");
+                if (!draft)
+                {
+                    return Json("""{"data":{"node":{"items":{"nodes":[{"id":"PVTI_new","content":{"id":"I_content"}}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}""");
+                }
+
+                Assert.Contains("creator { ... on Node { id } }", query, StringComparison.Ordinal);
+                return Json("""
+                    {"data":{"node":{"items":{"nodes":[
+                      {"id":"PVTI_before","type":"DRAFT_ISSUE","content":{"title":"Draft","body":"Body","creator":{"id":"U_sender"}}},
+                      {"id":"PVTI_external","type":"DRAFT_ISSUE","content":{"title":"Draft","body":"Body","creator":{"id":"U_other"}}},
+                      {"id":"PVTI_new","type":"DRAFT_ISSUE","content":{"title":"Draft","body":"Body","creator":{"id":"U_sender"}}}
+                    ],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}
+                    """.Replace("U_sender", HideCreator ? "" : "U_sender", StringComparison.Ordinal));
             }
 
             if (query.Contains("addProjectV2DraftIssue", StringComparison.Ordinal)
