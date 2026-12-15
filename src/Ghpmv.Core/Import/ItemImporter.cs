@@ -723,7 +723,59 @@ public sealed class ItemImporter
             "node.projectItems",
             cancellationToken: cancellationToken).ConfigureAwait(false))
         {
-            if (string.Equals(node.GetProperty("project").GetProperty("id").GetString(), projectId, StringComparison.Ordinal)
+            // GitHub can return null for memberships the token cannot read. Such an entry
+            // could belong to the target Project, so only a target scan gives a complete baseline.
+            if (node.ValueKind != JsonValueKind.Object
+                || !node.TryGetProperty("project", out var project)
+                || project.ValueKind != JsonValueKind.Object)
+            {
+                OnProgress?.Invoke("Some Project memberships of a target Issue or pull request are not readable; scanning the target Project for this item.");
+                return await FindContentItemIdsByProjectAsync(projectId, contentId, cancellationToken).ConfigureAwait(false);
+            }
+
+            if (string.Equals(project.GetProperty("id").GetString(), projectId, StringComparison.Ordinal)
+                && node.GetProperty("id").GetString() is { } id)
+            {
+                ids.Add(id);
+            }
+        }
+
+        return ids;
+    }
+
+    private async Task<IReadOnlyList<string>> FindContentItemIdsByProjectAsync(
+        string projectId,
+        string contentId,
+        CancellationToken cancellationToken)
+    {
+        var ids = new List<string>();
+        await foreach (var node in _client.QueryPaginatedAsync(
+            """
+            query($projectId: ID!, $after: String) {
+              node(id: $projectId) {
+                ... on ProjectV2 {
+                  items(first: 100, after: $after, archivedStates: [ARCHIVED, NOT_ARCHIVED]) {
+                    nodes {
+                      id
+                      content {
+                        ... on Issue { id }
+                        ... on PullRequest { id }
+                      }
+                    }
+                    pageInfo { hasNextPage endCursor }
+                  }
+                }
+              }
+            }
+            """,
+            new { projectId },
+            "node.items",
+            cancellationToken: cancellationToken).ConfigureAwait(false))
+        {
+            var content = node.GetProperty("content");
+            if (content.ValueKind == JsonValueKind.Object
+                && content.TryGetProperty("id", out var targetContentId)
+                && string.Equals(targetContentId.GetString(), contentId, StringComparison.Ordinal)
                 && node.GetProperty("id").GetString() is { } id)
             {
                 ids.Add(id);

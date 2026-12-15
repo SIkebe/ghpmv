@@ -113,6 +113,46 @@ public sealed class ItemImporterTargetLookupTests
     }
 
     [Fact]
+    public async Task Unreadable_membership_scans_target_and_keeps_hidden_target_item_in_baseline()
+    {
+        var directory = Directory.CreateTempSubdirectory("ghpmv-lookup-").FullName;
+        try
+        {
+            var handler = new Handler();
+            handler.Memberships.Add(("PVTI_hidden", ProjectId));
+            handler.HiddenMembershipIds.Add("PVTI_hidden");
+            handler.OnContentAdd = () =>
+            {
+                handler.Memberships.Add(("PVTI_new", ProjectId));
+                throw new HttpRequestException("Response ended prematurely.");
+            };
+            var progress = new List<string>();
+            using var client = new GitHubGraphQLClient("token", baseUrl: null, handler, (_, _) => Task.CompletedTask);
+            var importer = ContentImporter(client);
+            importer.OnProgress = progress.Add;
+            var snapshot = Snapshot(Issue(0));
+
+            await Assert.ThrowsAsync<AmbiguousMutationResultException>(
+                () => importer.ImportAsync(snapshot, Target, directory, Token));
+            var pending = Assert.Single((await ImportLog.LoadAsync(directory, Token))!.PendingContents).Value;
+            Assert.Equal(["PVTI_hidden"], pending.ExistingItemIds);
+
+            await importer.ImportAsync(snapshot, Target, directory, Token);
+
+            var completed = await ImportLog.LoadAsync(directory, Token);
+            Assert.NotNull(completed);
+            Assert.Equal("PVTI_new", completed.Items["0"]);
+            Assert.Equal(1, handler.ContentAdds);
+            Assert.True(handler.ProjectScans >= 2, "Each lookup with an unreadable membership must scan the target.");
+            Assert.Contains(progress, message => message.Contains("not readable", StringComparison.Ordinal));
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Fact]
     public async Task Membership_lookup_failure_stops_without_scanning_or_creating()
     {
         var directory = Directory.CreateTempSubdirectory("ghpmv-lookup-").FullName;
@@ -176,6 +216,7 @@ public sealed class ItemImporterTargetLookupTests
 
         public List<(string Id, string Title, string Body, string CreatorId)> Drafts { get; } = [];
         public List<(string Id, string ProjectId)> Memberships { get; } = [];
+        public HashSet<string> HiddenMembershipIds { get; } = [];
         public Func<string, string, string>? OnDraftCreate { get; set; }
         public Action? OnContentAdd { get; set; }
         public bool MembershipForbidden { get; init; }
@@ -205,7 +246,9 @@ public sealed class ItemImporterTargetLookupTests
                 // One membership per page so that pagination is exercised.
                 var offset = after is null ? 0 : int.Parse(after, CultureInfo.InvariantCulture);
                 var page = Memberships.Skip(offset).Take(1)
-                    .Select(membership => new { id = membership.Id, project = new { id = membership.ProjectId } })
+                    .Select(membership => HiddenMembershipIds.Contains(membership.Id)
+                        ? null
+                        : (object)new { id = membership.Id, project = new { id = membership.ProjectId } })
                     .ToArray();
                 var next = offset + page.Length;
                 return Data(new

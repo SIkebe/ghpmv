@@ -376,7 +376,7 @@ Do not blindly copy the suggested ID from an untrusted resume directory, use a b
 
 ### Issue and pull request recovery
 
-Issue and pull request creation avoids a full target Item scan per created Item: the baseline and resume lookup read only the content's own Project memberships (`projectItems`, including archived Items) and keep those in the target Project; every page is read on each lookup. Both supported hosts, github.com and GHE.com, provide `projectItems(includeArchived:)` on Issues and pull requests, so there is no full-scan fallback. Any lookup failure, including permission errors, stops the import before the create mutation.
+Issue and pull request creation avoids a full target Item scan per created Item: the baseline and resume lookup read only the content's own Project memberships (`projectItems`, including archived Items) and keep those in the target Project; every page is read on each lookup. Both supported hosts, github.com and GHE.com, provide `projectItems(includeArchived:)` on Issues and pull requests, so there is no host-level full-scan fallback. GitHub can return `null` for memberships the token cannot read; because such an entry could belong to the target Project, that lookup alone scans the target Project instead (all pages, including archived Items). Any lookup failure, including permission errors, stops the import before the create mutation.
 
 ### Draft Issue recovery
 
