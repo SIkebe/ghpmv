@@ -22,7 +22,6 @@ public sealed class ItemImporter
 
     private readonly GitHubGraphQLClient _client;
     private readonly Dictionary<string, string?> _userIdCache = new(StringComparer.OrdinalIgnoreCase);
-    private bool _useContentMembership = true;
 
     public ItemImporter(GitHubGraphQLClient client)
     {
@@ -695,58 +694,6 @@ public sealed class ItemImporter
         string contentId,
         CancellationToken cancellationToken)
     {
-        if (_useContentMembership)
-        {
-            try
-            {
-                return await FindContentMembershipIdsAsync(projectId, contentId, cancellationToken).ConfigureAwait(false);
-            }
-            catch (GitHubGraphQLException exception) when (IsUnsupportedContentMembership(exception))
-            {
-                _useContentMembership = false;
-                OnProgress?.Invoke("This host does not support archived content membership lookup; using full target Item scans.");
-            }
-        }
-
-        return await FindContentItemIdsByProjectAsync(projectId, contentId, cancellationToken).ConfigureAwait(false);
-    }
-
-    private static bool IsUnsupportedContentMembership(GitHubGraphQLException exception)
-    {
-        if (exception.ErrorsJson is null) return false;
-        try
-        {
-            using var document = JsonDocument.Parse(exception.ErrorsJson);
-            if (document.RootElement.ValueKind != JsonValueKind.Array || document.RootElement.GetArrayLength() == 0) return false;
-            return document.RootElement.EnumerateArray().All(error =>
-            {
-                if (error.ValueKind != JsonValueKind.Object
-                    || !error.TryGetProperty("extensions", out var extensions)
-                    || extensions.ValueKind != JsonValueKind.Object)
-                {
-                    return false;
-                }
-
-                var code = GraphQLDiagnosticSanitizer.GetString(extensions, "code");
-                var type = GraphQLDiagnosticSanitizer.GetString(extensions, "typeName");
-                var field = GraphQLDiagnosticSanitizer.GetString(extensions, "fieldName");
-                return (code == "undefinedField" && type is "Issue" or "PullRequest" && field == "projectItems")
-                    || (code == "argumentNotAccepted"
-                        && GraphQLDiagnosticSanitizer.GetString(extensions, "name") == "projectItems"
-                        && GraphQLDiagnosticSanitizer.GetString(extensions, "argumentName") == "includeArchived");
-            });
-        }
-        catch (JsonException)
-        {
-            return false;
-        }
-    }
-
-    private async Task<IReadOnlyList<string>> FindContentMembershipIdsAsync(
-        string projectId,
-        string contentId,
-        CancellationToken cancellationToken)
-    {
         var ids = new List<string>();
         // A fresh content-scoped baseline observes external changes without enumerating
         // every target item. Keep archived memberships for pending-operation recovery.
@@ -777,48 +724,6 @@ public sealed class ItemImporter
             cancellationToken: cancellationToken).ConfigureAwait(false))
         {
             if (string.Equals(node.GetProperty("project").GetProperty("id").GetString(), projectId, StringComparison.Ordinal)
-                && node.GetProperty("id").GetString() is { } id)
-            {
-                ids.Add(id);
-            }
-        }
-
-        return ids;
-    }
-
-    private async Task<IReadOnlyList<string>> FindContentItemIdsByProjectAsync(
-        string projectId,
-        string contentId,
-        CancellationToken cancellationToken)
-    {
-        var ids = new List<string>();
-        await foreach (var node in _client.QueryPaginatedAsync(
-            """
-            query($projectId: ID!, $after: String) {
-              node(id: $projectId) {
-                ... on ProjectV2 {
-                  items(first: 100, after: $after, archivedStates: [ARCHIVED, NOT_ARCHIVED]) {
-                    nodes {
-                      id
-                      content {
-                        ... on Issue { id }
-                        ... on PullRequest { id }
-                      }
-                    }
-                    pageInfo { hasNextPage endCursor }
-                  }
-                }
-              }
-            }
-            """,
-            new { projectId },
-            "node.items",
-            cancellationToken: cancellationToken).ConfigureAwait(false))
-        {
-            var content = node.GetProperty("content");
-            if (content.ValueKind == JsonValueKind.Object
-                && content.TryGetProperty("id", out var targetContentId)
-                && string.Equals(targetContentId.GetString(), contentId, StringComparison.Ordinal)
                 && node.GetProperty("id").GetString() is { } id)
             {
                 ids.Add(id);

@@ -113,32 +113,7 @@ public sealed class ItemImporterTargetLookupTests
     }
 
     [Fact]
-    public async Task Unsupported_content_membership_falls_back_to_project_scans_once()
-    {
-        var directory = Directory.CreateTempSubdirectory("ghpmv-lookup-").FullName;
-        try
-        {
-            var handler = new Handler { MembershipUnsupported = true };
-            var progress = new List<string>();
-            using var client = new GitHubGraphQLClient("token", baseUrl: null, handler, (_, _) => Task.CompletedTask);
-            var importer = ContentImporter(client);
-            importer.OnProgress = progress.Add;
-
-            var result = await importer.ImportAsync(Snapshot(Issue(0), Issue(1)), Target, directory, Token);
-
-            Assert.Equal(2, result.Created);
-            Assert.Equal(1, handler.MembershipPages);
-            Assert.Equal(2, handler.ProjectScans);
-            Assert.Single(progress, message => message.Contains("full target Item scans", StringComparison.Ordinal));
-        }
-        finally
-        {
-            Directory.Delete(directory, recursive: true);
-        }
-    }
-
-    [Fact]
-    public async Task Membership_lookup_permission_failure_is_not_a_fallback()
+    public async Task Membership_lookup_failure_stops_without_scanning_or_creating()
     {
         var directory = Directory.CreateTempSubdirectory("ghpmv-lookup-").FullName;
         try
@@ -203,7 +178,6 @@ public sealed class ItemImporterTargetLookupTests
         public List<(string Id, string ProjectId)> Memberships { get; } = [];
         public Func<string, string, string>? OnDraftCreate { get; set; }
         public Action? OnContentAdd { get; set; }
-        public bool MembershipUnsupported { get; init; }
         public bool MembershipForbidden { get; init; }
         public int ProjectScans { get; private set; }
         public int MembershipPages { get; private set; }
@@ -223,11 +197,6 @@ public sealed class ItemImporterTargetLookupTests
             if (query.Contains("projectItems(first: 100", StringComparison.Ordinal))
             {
                 MembershipPages++;
-                if (MembershipUnsupported)
-                {
-                    return Json("""{"errors":[{"message":"Field 'projectItems' doesn't exist on type 'Issue'","extensions":{"code":"undefinedField","typeName":"Issue","fieldName":"projectItems"}}]}""");
-                }
-
                 if (MembershipForbidden)
                 {
                     return Json("""{"data":null,"errors":[{"type":"FORBIDDEN","message":"Resource not accessible by integration"}]}""");
