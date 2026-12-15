@@ -62,10 +62,10 @@ public sealed class LargeMigrationPerformanceTests(ITestOutputHelper output)
             Assert.Equal(TailSize, handler.Creates);
             Assert.Equal(TailSize - 1, handler.Positions);
             Assert.Equal(1, handler.Archives);
-            // Upper budgets, not a required scan count: indexing/batching may reduce these to zero.
-            var scans = draft ? 1 : TailSize;
-            Assert.InRange(handler.PageRequests, 0, scans * ((itemCount + PageSize - 1) / PageSize));
-            Assert.InRange(handler.ReturnedNodes, 0, (long)scans * itemCount);
+            // Upper budgets, not a required scan count. Drafts read one baseline per run;
+            // Issue/PR membership lookups never enumerate the target.
+            Assert.InRange(handler.PageRequests, 0, draft ? (itemCount + PageSize - 1) / PageSize : TailSize);
+            Assert.InRange(handler.ReturnedNodes, 0, draft ? itemCount : TailSize);
             Assert.InRange(handler.Requests, TailSize, handler.PageRequests + TailSize * 4);
             var writes = ReadWriteMeter(directory);
             Assert.InRange(writes.Checkpoints, 1, TailSize * 5);
@@ -113,6 +113,46 @@ public sealed class LargeMigrationPerformanceTests(ITestOutputHelper output)
             Assert.Equal(0, handler.ReturnedNodes);
             Assert.InRange(handler.Requests, count, 2 * count + 2);
             await AssertDurableCompletionAsync(snapshot, directory);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    // Issue/PR baselines use content-scoped membership lookups instead of target scans.
+    [Theory]
+    [InlineData(100)]
+    [InlineData(200)]
+    [InlineData(400)]
+    public async Task Entirely_new_issue_import_has_linear_remote_work(int itemCount)
+    {
+        const bool draft = false;
+        var directory = Directory.CreateTempSubdirectory("ghpmv-scale-new-").FullName;
+        try
+        {
+            using var lease = ResumeStateStore.AcquireOperationLease(directory);
+            var snapshot = CreateSnapshot(itemCount, draft);
+            using var handler = new ScaleHandler(itemCount, draft, newItems: itemCount);
+            using var client = new GitHubGraphQLClient(
+                "synthetic-token", new Uri("https://example.test/graphql"), handler, (_, _) => Task.CompletedTask);
+            var importer = new ItemImporter(client)
+            {
+                RepositoryMapping = new Dictionary<string, string> { ["source/repo"] = "target/repo" },
+            };
+
+            var result = await importer.ImportAsync(snapshot, Target, directory, Token);
+
+            Assert.Empty(result.Warnings);
+            Assert.Equal(itemCount, result.Created);
+            Assert.Equal(itemCount, handler.Creates);
+            Assert.Equal(itemCount, handler.ItemCount);
+            // A per-item full target scan returns 0 + 1 + ... + (N - 1) nodes; these budgets reject it.
+            Assert.InRange(handler.PageRequests, 0, itemCount);
+            Assert.Equal(0, handler.ReturnedNodes);
+            Assert.InRange(handler.Requests, itemCount, 4 * itemCount);
+            await AssertDurableCompletionAsync(snapshot, directory);
+            output.WriteLine($"newItems={itemCount}, requests={handler.Requests}, pages={handler.PageRequests}, nodes={handler.ReturnedNodes}");
         }
         finally
         {
@@ -251,13 +291,28 @@ public sealed class LargeMigrationPerformanceTests(ITestOutputHelper output)
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             Requests++;
-            Assert.True(Requests <= newItems * ((count + PageSize - 1) / PageSize + 4),
+            Assert.True(Requests <= newItems * (4 + (draft ? (count + PageSize - 1) / PageSize : 0)),
                 "API request budget exceeded; stopping the synthetic workload.");
             using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(cancellationToken));
             var query = body.RootElement.GetProperty("query").GetString()!;
             body.RootElement.TryGetProperty("variables", out var variables);
             object data;
-            if (query.Contains("viewer { id }", StringComparison.Ordinal))
+            if (query.Contains("projectItems(first:", StringComparison.Ordinal))
+            {
+                Assert.False(draft);
+                Assert.Contains("includeArchived: true", query, StringComparison.Ordinal);
+                Assert.Contains("... on Issue", query, StringComparison.Ordinal);
+                Assert.Contains("... on PullRequest", query, StringComparison.Ordinal);
+                var index = int.Parse(variables.GetProperty("contentId").GetString()!["CONTENT_".Length..], CultureInfo.InvariantCulture);
+                Assert.InRange(index, count - newItems, count - 1);
+                PageRequests++;
+                var page = items.Contains(index)
+                    ? new[] { new { id = ItemId(index), project = new { id = Target.ProjectId } } }
+                    : [];
+                ReturnedNodes += page.Length;
+                data = new { node = new { projectItems = new { nodes = page, pageInfo = new { hasNextPage = false, endCursor = (string?)null } } } };
+            }
+            else if (query.Contains("viewer { id }", StringComparison.Ordinal))
             {
                 data = new { viewer = new { id = "U_sender" } };
             }
@@ -279,7 +334,7 @@ public sealed class LargeMigrationPerformanceTests(ITestOutputHelper output)
                 }).ToArray();
                 PageRequests++;
                 ReturnedNodes += page.Length;
-                Assert.True(ReturnedNodes <= (long)TailSize * count, "Target enumeration work budget exceeded.");
+                Assert.True(ReturnedNodes <= (draft ? (long)TailSize * count : newItems), "Target enumeration work budget exceeded.");
                 var next = offset + page.Length;
                 data = new
                 {

@@ -22,6 +22,7 @@ public sealed class ItemImporter
 
     private readonly GitHubGraphQLClient _client;
     private readonly Dictionary<string, string?> _userIdCache = new(StringComparer.OrdinalIgnoreCase);
+    private bool _useContentMembership = true;
 
     public ItemImporter(GitHubGraphQLClient client)
     {
@@ -690,6 +691,102 @@ public sealed class ItemImporter
     }
 
     private async Task<IReadOnlyList<string>> FindContentItemIdsAsync(
+        string projectId,
+        string contentId,
+        CancellationToken cancellationToken)
+    {
+        if (_useContentMembership)
+        {
+            try
+            {
+                return await FindContentMembershipIdsAsync(projectId, contentId, cancellationToken).ConfigureAwait(false);
+            }
+            catch (GitHubGraphQLException exception) when (IsUnsupportedContentMembership(exception))
+            {
+                _useContentMembership = false;
+                OnProgress?.Invoke("This host does not support archived content membership lookup; using full target Item scans.");
+            }
+        }
+
+        return await FindContentItemIdsByProjectAsync(projectId, contentId, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static bool IsUnsupportedContentMembership(GitHubGraphQLException exception)
+    {
+        if (exception.ErrorsJson is null) return false;
+        try
+        {
+            using var document = JsonDocument.Parse(exception.ErrorsJson);
+            if (document.RootElement.ValueKind != JsonValueKind.Array || document.RootElement.GetArrayLength() == 0) return false;
+            return document.RootElement.EnumerateArray().All(error =>
+            {
+                if (error.ValueKind != JsonValueKind.Object
+                    || !error.TryGetProperty("extensions", out var extensions)
+                    || extensions.ValueKind != JsonValueKind.Object)
+                {
+                    return false;
+                }
+
+                var code = GraphQLDiagnosticSanitizer.GetString(extensions, "code");
+                var type = GraphQLDiagnosticSanitizer.GetString(extensions, "typeName");
+                var field = GraphQLDiagnosticSanitizer.GetString(extensions, "fieldName");
+                return (code == "undefinedField" && type is "Issue" or "PullRequest" && field == "projectItems")
+                    || (code == "argumentNotAccepted"
+                        && GraphQLDiagnosticSanitizer.GetString(extensions, "name") == "projectItems"
+                        && GraphQLDiagnosticSanitizer.GetString(extensions, "argumentName") == "includeArchived");
+            });
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+
+    private async Task<IReadOnlyList<string>> FindContentMembershipIdsAsync(
+        string projectId,
+        string contentId,
+        CancellationToken cancellationToken)
+    {
+        var ids = new List<string>();
+        // A fresh content-scoped baseline observes external changes without enumerating
+        // every target item. Keep archived memberships for pending-operation recovery.
+        await foreach (var node in _client.QueryPaginatedAsync(
+            """
+            query($contentId: ID!, $after: String) {
+              node(id: $contentId) {
+                ... on Issue {
+                  projectItems(first: 100, after: $after, includeArchived: true) {
+                    nodes {
+                      id
+                      project { id }
+                    }
+                    pageInfo { hasNextPage endCursor }
+                  }
+                }
+                ... on PullRequest {
+                  projectItems(first: 100, after: $after, includeArchived: true) {
+                    nodes { id project { id } }
+                    pageInfo { hasNextPage endCursor }
+                  }
+                }
+              }
+            }
+            """,
+            new { contentId },
+            "node.projectItems",
+            cancellationToken: cancellationToken).ConfigureAwait(false))
+        {
+            if (string.Equals(node.GetProperty("project").GetProperty("id").GetString(), projectId, StringComparison.Ordinal)
+                && node.GetProperty("id").GetString() is { } id)
+            {
+                ids.Add(id);
+            }
+        }
+
+        return ids;
+    }
+
+    private async Task<IReadOnlyList<string>> FindContentItemIdsByProjectAsync(
         string projectId,
         string contentId,
         CancellationToken cancellationToken)
