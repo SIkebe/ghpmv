@@ -75,14 +75,12 @@ public sealed class ProjectExporter
 
         var projectInfo = ParseProjectInfo(project);
         var views = Sections.HasFlag(ProjectExportSections.Views)
-            ? await FetchViewsAsync(
-                project.GetProperty("views"),
-                ownerLogin,
-                projectNumber,
-                cancellationToken).ConfigureAwait(false)
+            ? await FetchViewsAsync(project, cancellationToken).ConfigureAwait(false)
             : [];
-        var workflows = ParseWorkflows(project.GetProperty("workflows"));
-        var linkedRepositories = ParseLinkedRepositories(project.GetProperty("repositories"));
+        var workflows = ParseWorkflows(await FetchNodesAsync(
+            project, "ProjectV2", "workflows", 50, "number name enabled", cancellationToken).ConfigureAwait(false));
+        var linkedRepositories = ReadStrings(await FetchNodesAsync(
+            project, "ProjectV2", "repositories", 100, "nameWithOwner", cancellationToken).ConfigureAwait(false), "nameWithOwner");
         OnProgress?.Invoke($"Fetched {views.Count} views and {workflows.Count} workflows.");
 
         var items = Sections.HasFlag(ProjectExportSections.Items)
@@ -217,7 +215,7 @@ public sealed class ProjectExporter
             OwnerField + ".projectV2.items",
             cancellationToken: cancellationToken).ConfigureAwait(false))
         {
-            items.Add(ParseItem(node, position: items.Count));
+            items.Add(await ParseItemAsync(node, items.Count, cancellationToken).ConfigureAwait(false));
         }
 
         return items;
@@ -271,25 +269,116 @@ public sealed class ProjectExporter
         return nodes;
     }
 
-    private async Task<List<ViewSnapshot>> FetchViewsAsync(
-        JsonElement initialConnection,
-        string ownerLogin,
-        int projectNumber,
+    private async Task<List<JsonElement>> FetchNodesAsync(
+        JsonElement parent,
+        string parentType,
+        string name,
+        int first,
+        string selection,
         CancellationToken cancellationToken)
     {
-        var views = ParseViews(initialConnection);
-        var connection = initialConnection;
-        while (TryGetNextPageCursor(connection, out var after))
+        var container = parent;
+        if (name == "visibleFields" && !parent.TryGetProperty("configuration", out container))
         {
-            var data = await _client.QueryAsync(
-                ViewsPageQuery,
-                new { login = ownerLogin, number = projectNumber, first = 50, after },
-                cancellationToken).ConfigureAwait(false);
-            connection = data.GetProperty(OwnerField).GetProperty("projectV2").GetProperty("views");
-            views.AddRange(ParseViews(connection));
+            throw new GitHubGraphQLException("Missing View configuration for visibleFields.");
         }
 
-        return views;
+        if (container.ValueKind != JsonValueKind.Object || !container.TryGetProperty(name, out var connection))
+        {
+            throw new GitHubGraphQLException($"Missing {parentType}.{name} connection.");
+        }
+
+        // Layouts without grouping or sorting may return null for these nullable connections.
+        if (connection.ValueKind == JsonValueKind.Null && name is "groupByFields" or "verticalGroupByFields" or "sortByFields")
+        {
+            return [];
+        }
+
+        if (connection.ValueKind != JsonValueKind.Object
+            || !connection.TryGetProperty("nodes", out var nodes) || nodes.ValueKind != JsonValueKind.Array
+            || !connection.TryGetProperty("pageInfo", out var info) || info.ValueKind != JsonValueKind.Object
+            || !info.TryGetProperty("hasNextPage", out var more) || more.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+        {
+            throw new GitHubGraphQLException($"Invalid nodes or pageInfo for {parentType}.{name}.");
+        }
+
+        var result = new List<JsonElement>(nodes.GetArrayLength());
+        var seen = more.GetBoolean() ? new HashSet<string>(
+            name is "repositories" or "assignees" ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal) : null;
+        foreach (var node in nodes.EnumerateArray())
+        {
+            AddNode(node);
+        }
+
+        if (!more.GetBoolean())
+        {
+            return result;
+        }
+
+        var after = GetOptionalString(info, "endCursor");
+        var id = GetOptionalString(parent, "id");
+        if (string.IsNullOrWhiteSpace(after) || string.IsNullOrWhiteSpace(id))
+        {
+            throw new GitHubGraphQLException($"Cannot continue {parentType}.{name} without an endCursor and parent ID.");
+        }
+
+        var order = name == "views" ? ", orderBy: { field: POSITION, direction: ASC }" : "";
+        var field = $$"""
+            {{name}}(first: $first, after: $after{{order}}) {
+              nodes { {{selection}} }
+              pageInfo { hasNextPage endCursor }
+            }
+            """;
+        var path = "node." + name;
+        if (name == "visibleFields")
+        {
+            field = "configuration { " + field + " }";
+            path = "node.configuration.visibleFields";
+        }
+
+        var query = $$"""
+            query($id: ID!, $first: Int!, $after: String) {
+              node(id: $id) {
+                ... on {{parentType}} { {{field}} }
+              }
+            }
+            """;
+        await foreach (var node in _client.QueryPaginatedAsync(
+            query, new { id, first, after }, path, cancellationToken: cancellationToken).ConfigureAwait(false))
+        {
+            AddNode(node);
+        }
+
+        return result;
+
+        void AddNode(JsonElement node)
+        {
+            if (node.ValueKind != JsonValueKind.Object)
+            {
+                throw new GitHubGraphQLException($"Invalid node in {parentType}.{name}.");
+            }
+
+            // Unsupported field value union members only select __typename and are not exported.
+            if (seen is not null && (name != "fieldValues" || node.TryGetProperty("field", out _)))
+            {
+                var key = name switch
+                {
+                    "views" or "workflows" => node.TryGetProperty("number", out var number)
+                        && number.ValueKind == JsonValueKind.Number ? number.GetRawText() : null,
+                    "repositories" => GetOptionalString(node, "nameWithOwner"),
+                    "assignees" => GetOptionalString(node, "login"),
+                    "fieldValues" or "sortByFields" => node.TryGetProperty("field", out var fieldNode)
+                        && fieldNode.ValueKind == JsonValueKind.Object ? GetOptionalString(fieldNode, "id") : null,
+                    _ => GetOptionalString(node, "id"),
+                };
+                if (string.IsNullOrWhiteSpace(key) || !seen.Add(key))
+                {
+                    throw new GitHubGraphQLException($"Missing or duplicate identity in {parentType}.{name}.");
+                }
+            }
+
+            result.Add(node);
+        }
     }
 
     private async Task<List<LinkedTeamSnapshot>> FetchLinkedTeamsAsync(
@@ -464,11 +553,16 @@ public sealed class ProjectExporter
         return result;
     }
 
-    private static List<ViewSnapshot> ParseViews(JsonElement connection)
+    private async Task<List<ViewSnapshot>> FetchViewsAsync(JsonElement project, CancellationToken cancellationToken)
     {
         var views = new List<ViewSnapshot>();
-        foreach (var node in connection.GetProperty("nodes").EnumerateArray())
+        var nodes = await FetchNodesAsync(project, "ProjectV2", "views", 50, ViewSelection, cancellationToken).ConfigureAwait(false);
+        foreach (var node in nodes)
         {
+            async Task<List<string>> FieldNamesAsync(string name, int first) =>
+                ReadStrings(await FetchNodesAsync(node, "ProjectV2View", name, first,
+                    FieldSelection, cancellationToken).ConfigureAwait(false), "name");
+
             views.Add(new ViewSnapshot
             {
                 Number = node.GetProperty("number").GetInt32(),
@@ -476,61 +570,33 @@ public sealed class ProjectExporter
                 Name = node.GetProperty("name").GetString() ?? string.Empty,
                 Layout = node.GetProperty("layout").GetString() ?? string.Empty,
                 Filter = GetOptionalString(node, "filter"),
-                GroupByFields = ParseFieldNameConnection(node, "groupByFields"),
-                SortByFields = ParseSortByFields(node),
-                VerticalGroupByFields = ParseFieldNameConnection(node, "verticalGroupByFields"),
-                VisibleFields = ParseVisibleFields(node),
+                GroupByFields = await FieldNamesAsync("groupByFields", 10).ConfigureAwait(false),
+                SortByFields = ParseSortByFields(await FetchNodesAsync(node, "ProjectV2View", "sortByFields",
+                    10, SortSelection, cancellationToken).ConfigureAwait(false)),
+                VerticalGroupByFields = await FieldNamesAsync("verticalGroupByFields", 10).ConfigureAwait(false),
+                VisibleFields = await FieldNamesAsync("visibleFields", 50).ConfigureAwait(false),
             });
         }
 
         return views;
     }
 
-    private static bool TryGetNextPageCursor(JsonElement connection, out string after)
+    private static List<string> ReadStrings(List<JsonElement> nodes, string propertyName)
     {
-        after = string.Empty;
-        if (!connection.TryGetProperty("pageInfo", out var pageInfo)
-            || !pageInfo.GetProperty("hasNextPage").GetBoolean())
+        var names = new List<string>(nodes.Count);
+        foreach (var node in nodes)
         {
-            return false;
-        }
-
-        after = pageInfo.GetProperty("endCursor").GetString()
-            ?? throw new GitHubGraphQLException("The View connection reported another page without an end cursor.");
-        return true;
-    }
-
-    private static List<string> ParseVisibleFields(JsonElement view)
-        => ParseFieldNameConnection(view.GetProperty("configuration"), "visibleFields");
-
-    private static List<string> ParseFieldNameConnection(JsonElement view, string propertyName)
-    {
-        var names = new List<string>();
-        if (!view.TryGetProperty(propertyName, out var connection) || connection.ValueKind != JsonValueKind.Object)
-        {
-            return names;
-        }
-
-        foreach (var node in connection.GetProperty("nodes").EnumerateArray())
-        {
-            if (node.TryGetProperty("name", out var name) && name.ValueKind == JsonValueKind.String)
-            {
-                names.Add(name.GetString()!);
-            }
+            names.Add(GetOptionalString(node, propertyName)
+                ?? throw new GitHubGraphQLException($"Missing {propertyName} in Project connection."));
         }
 
         return names;
     }
 
-    private static List<SortByFieldSnapshot> ParseSortByFields(JsonElement view)
+    private static List<SortByFieldSnapshot> ParseSortByFields(List<JsonElement> nodes)
     {
         var result = new List<SortByFieldSnapshot>();
-        if (!view.TryGetProperty("sortByFields", out var connection) || connection.ValueKind != JsonValueKind.Object)
-        {
-            return result;
-        }
-
-        foreach (var node in connection.GetProperty("nodes").EnumerateArray())
+        foreach (var node in nodes)
         {
             result.Add(new SortByFieldSnapshot
             {
@@ -542,24 +608,10 @@ public sealed class ProjectExporter
         return result;
     }
 
-    private static List<string> ParseLinkedRepositories(JsonElement connection)
-    {
-        var repositories = new List<string>();
-        foreach (var node in connection.GetProperty("nodes").EnumerateArray())
-        {
-            if (node.TryGetProperty("nameWithOwner", out var name) && name.ValueKind == JsonValueKind.String)
-            {
-                repositories.Add(name.GetString()!);
-            }
-        }
-
-        return repositories;
-    }
-
-    private static List<WorkflowSnapshot> ParseWorkflows(JsonElement connection)
+    private static List<WorkflowSnapshot> ParseWorkflows(List<JsonElement> nodes)
     {
         var workflows = new List<WorkflowSnapshot>();
-        foreach (var node in connection.GetProperty("nodes").EnumerateArray())
+        foreach (var node in nodes)
         {
             workflows.Add(new WorkflowSnapshot
             {
@@ -572,7 +624,7 @@ public sealed class ProjectExporter
         return workflows;
     }
 
-    private static ItemSnapshot ParseItem(JsonElement node, int position)
+    private async Task<ItemSnapshot> ParseItemAsync(JsonElement node, int position, CancellationToken cancellationToken)
     {
         var type = node.GetProperty("type").GetString() ?? string.Empty;
         var content = node.GetProperty("content");
@@ -598,7 +650,8 @@ public sealed class ProjectExporter
                         ? GetOptionalString(creator, "login")
                         : null,
                     CreatedAt = GetOptionalString(content, "createdAt"),
-                    Assignees = ParseAssignees(content),
+                    Assignees = ReadStrings(await FetchNodesAsync(content, "DraftIssue", "assignees",
+                        20, "login", cancellationToken).ConfigureAwait(false), "login"),
                 };
             }
         }
@@ -611,33 +664,15 @@ public sealed class ProjectExporter
             Repository = repository,
             Number = number,
             Draft = draft,
-            FieldValues = ParseFieldValues(node.GetProperty("fieldValues")),
+            FieldValues = ParseFieldValues(await FetchNodesAsync(node, "ProjectV2Item", "fieldValues",
+                50, FieldValueSelection, cancellationToken).ConfigureAwait(false)),
         };
     }
 
-    private static List<string> ParseAssignees(JsonElement content)
-    {
-        var assignees = new List<string>();
-        if (!content.TryGetProperty("assignees", out var connection) || connection.ValueKind != JsonValueKind.Object)
-        {
-            return assignees;
-        }
-
-        foreach (var node in connection.GetProperty("nodes").EnumerateArray())
-        {
-            if (node.TryGetProperty("login", out var login) && login.ValueKind == JsonValueKind.String)
-            {
-                assignees.Add(login.GetString()!);
-            }
-        }
-
-        return assignees;
-    }
-
-    private static List<FieldValueSnapshot> ParseFieldValues(JsonElement connection)
+    private static List<FieldValueSnapshot> ParseFieldValues(List<JsonElement> nodes)
     {
         var values = new List<FieldValueSnapshot>();
-        foreach (var node in connection.GetProperty("nodes").EnumerateArray())
+        foreach (var node in nodes)
         {
             var typeName = node.GetProperty("__typename").GetString();
             if (typeName is not ("ProjectV2ItemFieldTextValue"
@@ -670,8 +705,8 @@ public sealed class ProjectExporter
                     "IssueFieldNumberValue" => new FieldValueSnapshot
                     {
                         FieldName = fieldName,
-                        Number = issueFieldValue.GetProperty("value").ValueKind == JsonValueKind.Number
-                            ? issueFieldValue.GetProperty("value").GetDouble()
+                        Number = issueFieldValue.GetProperty("numberValue").ValueKind == JsonValueKind.Number
+                            ? issueFieldValue.GetProperty("numberValue").GetDouble()
                             : null,
                     },
                     "IssueFieldDateValue" => new FieldValueSnapshot
@@ -769,8 +804,6 @@ public sealed class ProjectExporter
 
     private string FieldsQuery => FieldsQueryTemplate.Replace("__OWNER__", OwnerField, StringComparison.Ordinal);
 
-    private string ViewsPageQuery => ViewsPageQueryTemplate.Replace("__OWNER__", OwnerField, StringComparison.Ordinal);
-
     private string StatusUpdatesQuery => StatusUpdatesQueryTemplate.Replace("__OWNER__", OwnerField, StringComparison.Ordinal);
 
     private const string TeamsQuery =
@@ -805,11 +838,25 @@ public sealed class ProjectExporter
         }
         """;
 
+    private const string FieldSelection = "... on ProjectV2FieldCommon { id name }";
+    private const string SortSelection = $$"""direction field { {{FieldSelection}} }""";
+    private const string ViewSelection =
+        $$"""
+        id number name layout filter
+        groupByFields(first: 10) { nodes { {{FieldSelection}} } pageInfo { hasNextPage endCursor } }
+        verticalGroupByFields(first: 10) { nodes { {{FieldSelection}} } pageInfo { hasNextPage endCursor } }
+        sortByFields(first: 10) { nodes { {{SortSelection}} } pageInfo { hasNextPage endCursor } }
+        configuration {
+          visibleFields(first: 50) { nodes { {{FieldSelection}} } pageInfo { hasNextPage endCursor } }
+        }
+        """;
+
     private const string MetadataQueryTemplate =
-        """
+        $$"""
         query($login: String!, $number: Int!) {
           __OWNER__(login: $login) {
             projectV2(number: $number) {
+              id
               title
               shortDescription
               readme
@@ -817,49 +864,15 @@ public sealed class ProjectExporter
               closed
               template
               views(first: 50, orderBy: { field: POSITION, direction: ASC }) {
-                nodes {
-                  number
-                  name
-                  layout
-                  filter
-                  groupByFields(first: 10) { nodes { ... on ProjectV2FieldCommon { name } } }
-                  verticalGroupByFields(first: 10) { nodes { ... on ProjectV2FieldCommon { name } } }
-                  sortByFields(first: 10) { nodes { direction field { ... on ProjectV2FieldCommon { name } } } }
-                  configuration {
-                    visibleFields(first: 50) { nodes { ... on ProjectV2FieldCommon { name } } }
-                  }
-                }
+                nodes { {{ViewSelection}} }
                 pageInfo { hasNextPage endCursor }
               }
               workflows(first: 50) {
                 nodes { number name enabled }
+                pageInfo { hasNextPage endCursor }
               }
               repositories(first: 100) {
                 nodes { nameWithOwner }
-              }
-            }
-          }
-        }
-        """;
-
-    private const string ViewsPageQueryTemplate =
-        """
-        query($login: String!, $number: Int!, $first: Int!, $after: String) {
-          __OWNER__(login: $login) {
-            projectV2(number: $number) {
-              views(first: $first, after: $after, orderBy: { field: POSITION, direction: ASC }) {
-                nodes {
-                  number
-                  name
-                  layout
-                  filter
-                  groupByFields(first: 10) { nodes { ... on ProjectV2FieldCommon { name } } }
-                  verticalGroupByFields(first: 10) { nodes { ... on ProjectV2FieldCommon { name } } }
-                  sortByFields(first: 10) { nodes { direction field { ... on ProjectV2FieldCommon { name } } } }
-                  configuration {
-                    visibleFields(first: 50) { nodes { ... on ProjectV2FieldCommon { name } } }
-                  }
-                }
                 pageInfo { hasNextPage endCursor }
               }
             }
@@ -945,45 +958,53 @@ public sealed class ProjectExporter
         """;
 
     private const string ItemsQueryTemplate =
-        """
+        $$"""
         query($login: String!, $number: Int!, $first: Int!, $after: String) {
           __OWNER__(login: $login) {
             projectV2(number: $number) {
               items(first: $first, after: $after, archivedStates: [ARCHIVED, NOT_ARCHIVED]) {
                 nodes {
+                  id
                   type
                   isArchived
                   content {
                     ... on Issue { number repository { nameWithOwner } }
                     ... on PullRequest { number repository { nameWithOwner } }
-                    ... on DraftIssue { title body createdAt creator { login } assignees(first: 20) { nodes { login } } }
+                    ... on DraftIssue {
+                      id title body createdAt creator { login }
+                      assignees(first: 20) { nodes { login } pageInfo { hasNextPage endCursor } }
+                    }
                   }
                   fieldValues(first: 50) {
-                    nodes {
-                      __typename
-                      ... on ProjectV2ItemFieldTextValue { text field { ... on ProjectV2FieldCommon { name } } }
-                      ... on ProjectV2ItemFieldNumberValue { number field { ... on ProjectV2FieldCommon { name } } }
-                      ... on ProjectV2ItemFieldDateValue { date field { ... on ProjectV2FieldCommon { name } } }
-                      ... on ProjectV2ItemFieldSingleSelectValue { name field { ... on ProjectV2FieldCommon { name } } }
-                      ... on ProjectV2ItemFieldMultiSelectValue { options { name } field { ... on ProjectV2FieldCommon { name } } }
-                      ... on ProjectV2ItemFieldIterationValue { title field { ... on ProjectV2FieldCommon { name } } }
-                      ... on ProjectV2ItemIssueFieldValue {
-                        field { ... on ProjectV2FieldCommon { name } }
-                        issueFieldValue {
-                          __typename
-                          ... on IssueFieldTextValue { value }
-                          ... on IssueFieldNumberValue { value }
-                          ... on IssueFieldDateValue { value }
-                          ... on IssueFieldSingleSelectValue { name }
-                          ... on IssueFieldMultiSelectValue { options { name } }
-                        }
-                      }
-                    }
+                    nodes { {{FieldValueSelection}} }
+                    pageInfo { hasNextPage endCursor }
                   }
                 }
                 pageInfo { hasNextPage endCursor }
               }
             }
+          }
+        }
+        """;
+
+    private const string FieldValueSelection =
+        $$"""
+        __typename
+        ... on ProjectV2ItemFieldTextValue { text field { {{FieldSelection}} } }
+        ... on ProjectV2ItemFieldNumberValue { number field { {{FieldSelection}} } }
+        ... on ProjectV2ItemFieldDateValue { date field { {{FieldSelection}} } }
+        ... on ProjectV2ItemFieldSingleSelectValue { name field { {{FieldSelection}} } }
+        ... on ProjectV2ItemFieldMultiSelectValue { options { name } field { {{FieldSelection}} } }
+        ... on ProjectV2ItemFieldIterationValue { title field { {{FieldSelection}} } }
+        ... on ProjectV2ItemIssueFieldValue {
+          field { {{FieldSelection}} }
+          issueFieldValue {
+            __typename
+            ... on IssueFieldTextValue { value }
+            ... on IssueFieldNumberValue { numberValue: value }
+            ... on IssueFieldDateValue { value }
+            ... on IssueFieldSingleSelectValue { name }
+            ... on IssueFieldMultiSelectValue { options { name } }
           }
         }
         """;

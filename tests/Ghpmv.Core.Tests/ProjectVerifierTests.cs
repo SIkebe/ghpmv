@@ -266,11 +266,36 @@ public class ProjectVerifierTests
     }
 
     [Fact]
+    public async Task VerifyAsync_reports_extra_repository_on_continuation_page()
+    {
+        using var handler = new StubHandler(
+            """
+            {"data":{"organization":{"projectV2":{
+              "id":"P","title":"Fixture","public":false,"closed":false,"template":false,
+              "workflows":{"nodes":[],"pageInfo":{"hasNextPage":false}},
+              "repositories":{"nodes":[{"nameWithOwner":"org/expected"}],"pageInfo":{"hasNextPage":true,"endCursor":"r"}}
+            }}}}
+            """,
+            """{"data":{"node":{"repositories":{"nodes":[{"nameWithOwner":"org/extra"}],"pageInfo":{"hasNextPage":false}}}}}""");
+        using var client = new GitHubGraphQLClient("dummy-token", baseUrl: null, handler, delayAsync: null);
+        var verifier = new ProjectVerifier(client)
+        {
+            IncludedCategories = new HashSet<string>(StringComparer.Ordinal) { VerifyCategories.LinkedRepository },
+        };
+        var source = BuildSnapshot() with { LinkedRepositories = ["org/expected"] };
+        var report = await verifier.VerifyAsync(source, "org", 42, TestContext.Current.CancellationToken);
+
+        var difference = Assert.Single(report.Differences);
+        Assert.Equal(VerifySeverity.Warning, difference.Severity);
+        Assert.Contains("org/extra", difference.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task VerifyAsync_applies_post_export_hook_before_comparison()
     {
         using var handler = new StubHandler(
             """
-            {"data":{"organization":{"projectV2":{"title":"Raw target","shortDescription":null,"readme":null,"public":false,"closed":false,"template":false,"views":{"nodes":[]},"workflows":{"nodes":[]},"repositories":{"nodes":[]}}}}}
+            {"data":{"organization":{"projectV2":{"title":"Raw target","shortDescription":null,"readme":null,"public":false,"closed":false,"template":false,"views":{"pageInfo":{"hasNextPage":false},"nodes":[]},"workflows":{"pageInfo":{"hasNextPage":false},"nodes":[]},"repositories":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}
             """,
             """
             {"data":{"organization":{"projectV2":{"items":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}
@@ -318,7 +343,7 @@ public class ProjectVerifierTests
     {
         using var handler = new StubHandler(
             """
-            {"data":{"organization":{"projectV2":{"title":"Fixture","shortDescription":"desc","readme":"# Readme","public":false,"closed":false,"template":false,"views":{"nodes":[]},"workflows":{"nodes":[]},"repositories":{"nodes":[]}}}}}
+            {"data":{"organization":{"projectV2":{"title":"Fixture","shortDescription":"desc","readme":"# Readme","public":false,"closed":false,"template":false,"views":{"pageInfo":{"hasNextPage":false},"nodes":[]},"workflows":{"pageInfo":{"hasNextPage":false},"nodes":[]},"repositories":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}
             """);
         using var client = new GitHubGraphQLClient("dummy-token", baseUrl: null, handler, delayAsync: null);
         var source = BuildSnapshot() with
@@ -367,7 +392,7 @@ public class ProjectVerifierTests
     {
         using var handler = new StubHandler(
             """
-            {"data":{"organization":{"projectV2":{"title":"Fixture","shortDescription":"desc","readme":"# Readme","public":false,"closed":false,"template":false,"views":{"nodes":[]},"workflows":{"nodes":[]},"repositories":{"nodes":[]}}}}}
+            {"data":{"organization":{"projectV2":{"title":"Fixture","shortDescription":"desc","readme":"# Readme","public":false,"closed":false,"template":false,"views":{"pageInfo":{"hasNextPage":false},"nodes":[]},"workflows":{"pageInfo":{"hasNextPage":false},"nodes":[]},"repositories":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}
             """,
             """
             {"data":{"organization":{"projectV2":{"teams":{"nodes":[{"name":"Platform","slug":"platform","organization":{"login":"target-org"}}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}
@@ -406,7 +431,7 @@ public class ProjectVerifierTests
     {
         using var handler = new StubHandler(
             """
-            {"data":{"user":{"projectV2":{"title":"Fixture","shortDescription":"desc","readme":"# Readme","public":false,"closed":false,"template":false,"views":{"nodes":[]},"workflows":{"nodes":[]},"repositories":{"nodes":[]}}}}}
+            {"data":{"user":{"projectV2":{"title":"Fixture","shortDescription":"desc","readme":"# Readme","public":false,"closed":false,"template":false,"views":{"pageInfo":{"hasNextPage":false},"nodes":[]},"workflows":{"pageInfo":{"hasNextPage":false},"nodes":[]},"repositories":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}
             """,
             """
             {"data":{"user":{"projectV2":{"items":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}

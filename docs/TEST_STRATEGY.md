@@ -26,6 +26,10 @@
 
 `GitHubGraphQLClientTests` は pagination の各ページに `nodes` 配列が必要であることを検証します。空配列は正常な0件として扱い、後続ページがあれば継続します。一方、`nodes` の欠落・null・配列以外、および connection が object でない場合は `GitHubGraphQLException` とし、途中ページでも不完全な結果を正常終了として返しません。GraphQL schema が null を許容する場合も、この全件列挙メソッドでは取得完了を確認できないため、空配列とは区別します。
 
+`ProjectExporterTests` と `ProjectVerifierTests` は、Export と Verify の再取得で [GraphQL の pagination](https://docs.github.com/en/graphql/guides/using-pagination-in-the-graphql-api) を検証します。初回の `first` は Linked repositories が 100、Views・Workflows・`configuration.visibleFields`・Item の `fieldValues` が 50、Draft Issue の `assignees` が 20、View の `groupByFields`・`verticalGroupByFields`・`sortByFields` が 10 です。[公開 schema](https://docs.github.com/public/fpt/schema.docs.graphql) の各 connection で `hasNextPage` が true の場合だけ、親の ID とその connection の `endCursor` から続きを取得し、API の順序で追加します。`pageInfo` の欠落、不正な継続 cursor、ページ間の同一 ID などはエラーとし、不完全な snapshot を比較に使いません。
+
+[Project の Fields は最大 50 件](https://docs.github.com/en/issues/planning-and-tracking-with-projects/learning-about-projects/about-projects)です。テストでは少数のノードでも継続ページを返す模擬応答を使い、製品上限を超えるデータを作成せずに cursor の扱いを検証します。Linked repositories は 101 件のケースも検証します。
+
 120件の pagination 統合テストの project / draft 作成は `MutationAsync` の create policy を使います。応答不明の作成を query 用の再試行で重複実行し、期待件数と異なる project を作ることを防ぎます。これは一覧欠落を解消する処理ではありません。
 
 ## ローカル実行

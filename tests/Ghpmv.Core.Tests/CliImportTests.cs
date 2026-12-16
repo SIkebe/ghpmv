@@ -1860,8 +1860,8 @@ public class CliImportTests
         """
         {"data":{"organization":{"projectV2":{
           "title":"Roadmap","shortDescription":null,"readme":null,"public":false,"closed":false,"template":false,
-          "views":{"nodes":[]},"workflows":{"nodes":[]},
-          "repositories":{"nodes":[{"nameWithOwner":"target/extra"}]}
+          "views":{"pageInfo":{"hasNextPage":false},"nodes":[]},"workflows":{"pageInfo":{"hasNextPage":false},"nodes":[]},
+          "repositories":{"pageInfo":{"hasNextPage":false},"nodes":[{"nameWithOwner":"target/extra"}]}
         }}}}
         """;
 
