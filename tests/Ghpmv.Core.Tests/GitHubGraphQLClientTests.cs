@@ -47,19 +47,35 @@ public class GitHubGraphQLClientTests
     }
 
     [Theory]
-    [InlineData(3, 2, "minimum")]
-    [InlineData(100, 4, "transient retries")]
-    public async Task Pagination_stops_on_transport_timeout_at_minimum_or_retry_cap(int first, int attempts, string message)
+    [InlineData(3, 2)]
+    [InlineData(100, 4)]
+    public async Task Pagination_stops_on_transport_timeout_at_minimum_within_retry_cap(int first, int attempts)
     {
         using var handler = new TimeoutHandler();
         using var client = new GitHubGraphQLClient("dummy-token", null, handler, (_, _) => Task.CompletedTask);
         var token = TestContext.Current.CancellationToken;
         var error = await Assert.ThrowsAsync<GitHubGraphQLException>(() =>
             client.QueryPaginatedAsync(PageQuery, new { first }, "items", cancellationToken: token).ToListAsync(token).AsTask());
-        Assert.Contains(message, error.Message, StringComparison.Ordinal);
+        Assert.Contains("minimum", error.Message, StringComparison.Ordinal);
         Assert.Equal("request-timeout", error.FailureReason);
         Assert.Equal(attempts - 1, error.RetryCount);
         Assert.Equal(attempts, handler.Attempts);
+    }
+
+    [Fact]
+    public async Task Pagination_uses_the_last_timeout_retry_to_try_one_node_at_the_same_cursor()
+    {
+        using var handler = new StubHandler(
+            JsonResponse(HttpStatusCode.GatewayTimeout, ""),
+            JsonResponse(HttpStatusCode.GatewayTimeout, ""),
+            JsonResponse(HttpStatusCode.GatewayTimeout, ""),
+            Page(1, null));
+        using var client = CreateClient(handler, []);
+        var token = TestContext.Current.CancellationToken;
+        var nodes = await client.QueryPaginatedAsync(PageQuery, new { first = 50, after = "a" }, "items", cancellationToken: token)
+            .ToListAsync(token);
+        Assert.Equal(1, Assert.Single(nodes).GetProperty("id").GetInt32());
+        Assert.Equal([(50, "a"), (25, "a"), (12, "a"), (1, "a")], handler.RequestBodies.Select(PageVariables));
     }
 
     [Fact]
@@ -79,7 +95,7 @@ public class GitHubGraphQLClientTests
             client.QueryPaginatedAsync(PageQuery, new { first = 100 }, "items", cancellationToken: token).ToListAsync(token).AsTask());
         Assert.Equal("request-timeout", error.FailureReason);
         Assert.Equal(4, error.RetryCount);
-        Assert.Equal([100, 100, 50, 50, 25], handler.RequestBodies.Select(body => PageVariables(body).First));
+        Assert.Equal([100, 100, 50, 50, 1], handler.RequestBodies.Select(body => PageVariables(body).First));
         Assert.Equal([1d, 10d, 120d, 4d], delays.Select(delay => delay.TotalSeconds));
     }
 

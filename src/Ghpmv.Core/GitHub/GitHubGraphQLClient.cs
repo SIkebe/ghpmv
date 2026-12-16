@@ -468,7 +468,7 @@ public sealed class GitHubGraphQLClient : IDisposable
             }
 
             _successes = 0;
-            _size /= 2;
+            _size = Retries == MaxServerErrorRetries - 1 ? 1 : _size / 2;
             variables["first"] = _size;
             ReplacementPayload = JsonSerializer.Serialize(new { query, variables });
             return $"Paginated query timed out; retrying the same cursor with first={_size}";
