@@ -141,11 +141,12 @@ public sealed class GitHubGraphQLClient : IDisposable
         string query,
         MutationContext? mutation,
         bool retryInternalErrors,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        AdaptivePage? page = null)
     {
         try
         {
-            return await ExecuteOperationCoreAsync(payload, query, mutation, retryInternalErrors, cancellationToken).ConfigureAwait(false);
+            return await ExecuteOperationCoreAsync(payload, query, mutation, retryInternalErrors, page, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception exception) when (Ghpmv.Core.Import.MigrationDiagnostics.Capture(
             exception, mutation?.OperationName ?? Ghpmv.Core.Import.MigrationDiagnostics.Current?.Operation ?? "query"))
@@ -159,6 +160,7 @@ public sealed class GitHubGraphQLClient : IDisposable
         string query,
         MutationContext? mutation,
         bool retryInternalErrors,
+        AdaptivePage? page,
         CancellationToken cancellationToken)
     {
         var temporaryConflictRetries = 0;
@@ -169,7 +171,7 @@ public sealed class GitHubGraphQLClient : IDisposable
 
         while (true)
         {
-            using var response = await ExecuteAsync(payload, mutation, () => attempt++, budget, cancellationToken).ConfigureAwait(false);
+            using var response = await ExecuteAsync(payload, mutation, () => attempt++, budget, page, cancellationToken).ConfigureAwait(false);
             try
             {
                 var document = response.Document;
@@ -265,18 +267,27 @@ public sealed class GitHubGraphQLClient : IDisposable
                     continue;
                 }
 
+                if (page is not null && errors.ValueKind == JsonValueKind.Array && errors.GetArrayLength() > 0
+                    && errors.EnumerateArray().All(IsTimeoutError))
+                {
+                    var reason = page.Reduce(response.StatusCode, response.RequestId, attempt - 1);
+                    var delay = GetBackoff(page.Retries++);
+                    await NotifyAndDelayAsync(reason, delay, cancellationToken).ConfigureAwait(false);
+                    continue;
+                }
+
                 // Projects V2 mutations occasionally fail with UNPROCESSABLE
                 // "…temporary conflict. Please try again." — the API explicitly asks
                 // for a retry and the failed attempt has no side effects.
-                if (temporaryConflictRetries < MaxServerErrorRetries
+                if ((page?.Retries ?? temporaryConflictRetries) < MaxServerErrorRetries
                     && (mutation is not { RetryPolicy: MutationRetryPolicy.Create }
                         || !document.RootElement.TryGetProperty("data", out var conflictData) || conflictData.ValueKind == JsonValueKind.Null)
                     && errors.ValueKind == JsonValueKind.Array && errors.GetArrayLength() == 1
                     && GraphQLDiagnosticSanitizer.GetString(errors[0], "type") == "UNPROCESSABLE"
                     && GraphQLDiagnosticSanitizer.GetString(errors[0], "message")?.Contains("temporary conflict", StringComparison.OrdinalIgnoreCase) == true)
                 {
-                    var backoff = GetBackoff(temporaryConflictRetries);
-                    temporaryConflictRetries++;
+                    var backoff = GetBackoff(page?.Retries ?? temporaryConflictRetries);
+                    temporaryConflictRetries = page is null ? temporaryConflictRetries + 1 : ++page.Retries;
                     await NotifyAndDelayAsync(
                         string.Create(CultureInfo.InvariantCulture, $"Temporary conflict reported by the API; retrying in {backoff.TotalSeconds:0}s (attempt {temporaryConflictRetries}/{MaxServerErrorRetries})."),
                         backoff,
@@ -300,12 +311,12 @@ public sealed class GitHubGraphQLClient : IDisposable
                 }
 
                 if (retryInternalErrors
-                    && internalErrorRetries < MaxServerErrorRetries
+                    && (page?.Retries ?? internalErrorRetries) < MaxServerErrorRetries
                     && mutation is null or { RetryPolicy: MutationRetryPolicy.Idempotent }
                     && errorsJson.Contains("Something went wrong while executing your query", StringComparison.OrdinalIgnoreCase))
                 {
-                    var backoff = GetBackoff(internalErrorRetries);
-                    internalErrorRetries++;
+                    var backoff = GetBackoff(page?.Retries ?? internalErrorRetries);
+                    internalErrorRetries = page is null ? internalErrorRetries + 1 : ++page.Retries;
                     await NotifyAndDelayAsync(
                         string.Create(CultureInfo.InvariantCulture, $"GitHub reported an internal GraphQL error; retrying in {backoff.TotalSeconds:0}s (attempt {internalErrorRetries}/{MaxServerErrorRetries})."),
                         backoff,
@@ -349,7 +360,9 @@ public sealed class GitHubGraphQLClient : IDisposable
     /// found at <paramref name="connectionPath"/> (dot-separated path inside "data",
     /// e.g. "organization.projectsV2"). The connection must select
     /// "nodes" and "pageInfo { hasNextPage endCursor }", and the query must declare a
-    /// cursor variable (default name "after"). Every page must contain a nodes array;
+    /// cursor variable (default name "after"). A supplied nonempty cursor resumes after
+    /// that cursor. A positive integer "first" enables adaptive sizing on timeouts.
+    /// Every page must contain a nodes array;
     /// missing, null, or non-array nodes fail rather than silently returning incomplete results.
     /// </summary>
     public async IAsyncEnumerable<JsonElement> QueryPaginatedAsync(
@@ -364,12 +377,28 @@ public sealed class GitHubGraphQLClient : IDisposable
         ArgumentException.ThrowIfNullOrWhiteSpace(cursorVariableName);
 
         var variableMap = ToVariableMap(variables);
-        string? cursor = null;
+        var cursor = variableMap.GetValueOrDefault(cursorVariableName) is JsonElement { ValueKind: JsonValueKind.String } initial
+            ? initial.GetString() : null;
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        if (!string.IsNullOrEmpty(cursor))
+        {
+            seen.Add(cursor);
+        }
+        else
+        {
+            cursor = null;
+        }
+
+        var page = cursorVariableName != "first"
+            && variableMap.GetValueOrDefault("first") is JsonElement { ValueKind: JsonValueKind.Number } first
+            && first.TryGetInt32(out var size) && size > 0
+            ? new AdaptivePage(query, variableMap, size) : null;
 
         while (true)
         {
             variableMap[cursorVariableName] = cursor;
-            var data = await QueryAsync(query, variableMap, cancellationToken).ConfigureAwait(false);
+            var payload = JsonSerializer.Serialize(new { query, variables = variableMap });
+            var data = await ExecuteOperationAsync(payload, query, null, true, cancellationToken, page).ConfigureAwait(false);
 
             var connection = NavigatePath(data, connectionPath);
             if (connection.ValueKind != JsonValueKind.Object
@@ -380,18 +409,81 @@ public sealed class GitHubGraphQLClient : IDisposable
                     $"Connection '{connectionPath}' must contain a 'nodes' array; the response cannot be treated as a complete result.");
             }
 
+            if (!connection.TryGetProperty("pageInfo", out var pageInfo) || pageInfo.ValueKind != JsonValueKind.Object
+                || !pageInfo.TryGetProperty("hasNextPage", out var hasNext)
+                || hasNext.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+            {
+                throw new GitHubGraphQLException($"Connection '{connectionPath}' must contain a boolean 'pageInfo.hasNextPage'.");
+            }
+
+            if (hasNext.GetBoolean()
+                && (!pageInfo.TryGetProperty("endCursor", out var end) || end.ValueKind != JsonValueKind.String
+                    || string.IsNullOrWhiteSpace(cursor = end.GetString()) || !seen.Add(cursor)))
+            {
+                throw new GitHubGraphQLException($"Connection '{connectionPath}' returned a missing, invalid or repeated 'endCursor'.");
+            }
+
             foreach (var node in nodes.EnumerateArray())
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 yield return node;
             }
 
-            var pageInfo = connection.GetProperty("pageInfo");
-            if (!pageInfo.GetProperty("hasNextPage").GetBoolean())
+            if (!hasNext.GetBoolean())
             {
                 yield break;
             }
 
-            cursor = pageInfo.GetProperty("endCursor").GetString();
+            page?.Advance();
+        }
+    }
+
+    private static bool IsTimeoutError(JsonElement error) =>
+        GraphQLDiagnosticSanitizer.GetString(error, "type") == "TIMEOUT"
+        || GraphQLDiagnosticSanitizer.GetString(error, "message")?.StartsWith(
+            "We couldn't respond to your request in time", StringComparison.OrdinalIgnoreCase) == true;
+
+    private sealed class AdaptivePage(string query, Dictionary<string, object?> variables, int maximum)
+    {
+        private readonly int _maximum = maximum;
+        private int _size = maximum;
+        private int _successes;
+        public int Retries { get; set; }
+        public string? ReplacementPayload { get; private set; }
+
+        public string Reduce(HttpStatusCode? status, string? requestId, int retryCount)
+        {
+            if (_size == 1 || Retries >= MaxServerErrorRetries)
+            {
+                throw new GitHubGraphQLException(_size == 1
+                    ? "Paginated query timed out at the minimum page size (first=1)."
+                    : $"Paginated query timed out after {MaxServerErrorRetries} transient retries (first={_size}).")
+                {
+                    FailureReason = "request-timeout",
+                    OperationKind = "query",
+                    StatusCode = status,
+                    RequestId = requestId,
+                    RetryCount = retryCount,
+                };
+            }
+
+            _successes = 0;
+            _size /= 2;
+            variables["first"] = _size;
+            ReplacementPayload = JsonSerializer.Serialize(new { query, variables });
+            return $"Paginated query timed out; retrying the same cursor with first={_size}";
+        }
+
+        public void Advance()
+        {
+            Retries = 0;
+            ReplacementPayload = null;
+            if (_size < _maximum && ++_successes == 2)
+            {
+                _size = (int)Math.Min(_maximum, 2L * _size);
+                variables["first"] = _size;
+                _successes = 0;
+            }
         }
     }
 
@@ -411,14 +503,15 @@ public sealed class GitHubGraphQLClient : IDisposable
         MutationContext? mutation,
         Func<int> nextAttempt,
         RateLimitBudget budget,
+        AdaptivePage? page,
         CancellationToken cancellationToken)
     {
-        var serverErrorRetries = 0;
+        var serverErrorRetries = page?.Retries ?? 0;
 
         // A sent StringContent cannot be reused, so each attempt builds a fresh request.
         HttpRequestMessage CreateRequest() => new(HttpMethod.Post, (Uri?)null)
         {
-            Content = new StringContent(payload, Encoding.UTF8, "application/json"),
+            Content = new StringContent(page?.ReplacementPayload ?? payload, Encoding.UTF8, "application/json"),
         };
 
         while (true)
@@ -489,6 +582,13 @@ public sealed class GitHubGraphQLClient : IDisposable
                 catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
                 {
                     response?.Dispose();
+                    if (page is not null)
+                    {
+                        page.Retries = serverErrorRetries;
+                        var reason = page.Reduce(null, null, retryCount);
+                        await NotifyAndDelayAsync(reason, GetBackoff(serverErrorRetries++), cancellationToken).ConfigureAwait(false);
+                        continue;
+                    }
                     if (serverErrorRetries >= MaxServerErrorRetries)
                     {
                         throw new GitHubGraphQLException(
@@ -527,6 +627,10 @@ public sealed class GitHubGraphQLClient : IDisposable
                         if (!RateLimitHeaders.HasLimitErrors(document.RootElement))
                         {
                             _gate.Observe(headers, now);
+                        }
+                        if (page is not null)
+                        {
+                            page.Retries = serverErrorRetries;
                         }
                         return new GraphQLResponse(document, status, requestId, body, requestAttempt, headers, now);
                     }
@@ -597,7 +701,8 @@ public sealed class GitHubGraphQLClient : IDisposable
                 }
 
                 // Transient server errors: exponential backoff, up to 3 retries.
-                if ((int)status >= 500)
+                var pageTimeout = page is not null && status is HttpStatusCode.RequestTimeout or HttpStatusCode.GatewayTimeout;
+                if ((int)status >= 500 || pageTimeout)
                 {
                     if (mutation is { RetryPolicy: MutationRetryPolicy.Create })
                     {
@@ -611,6 +716,12 @@ public sealed class GitHubGraphQLClient : IDisposable
                             retryCount: retryCount);
                     }
 
+                    var reason = $"Server error {(int)status}";
+                    if (pageTimeout)
+                    {
+                        page!.Retries = serverErrorRetries;
+                        reason = page.Reduce(status, requestId, retryCount);
+                    }
                     if (serverErrorRetries >= MaxServerErrorRetries)
                     {
                         throw new GitHubGraphQLException($"Server error {(int)status} persisted after {MaxServerErrorRetries} retries.")
@@ -628,12 +739,12 @@ public sealed class GitHubGraphQLClient : IDisposable
                     if (headers.RetryAfter > TimeSpan.Zero || headers.Exhausted)
                     {
                         var minimum = headers.Delay(budget.Waits);
-                        CheckBudget(await budget.WaitAsync("Server error (Retry-After or rate limit)",
+                        CheckBudget(await budget.WaitAsync(reason + " (Retry-After or rate limit)",
                             minimum > backoff ? minimum : backoff).ConfigureAwait(false));
                         continue;
                     }
                     await NotifyAndDelayAsync(
-                        string.Create(CultureInfo.InvariantCulture, $"Server error {(int)status}; backing off {backoff.TotalSeconds:0}s (attempt {serverErrorRetries}/{MaxServerErrorRetries})."),
+                        string.Create(CultureInfo.InvariantCulture, $"{reason}; backing off {backoff.TotalSeconds:0}s (attempt {serverErrorRetries}/{MaxServerErrorRetries})."),
                         backoff,
                         cancellationToken).ConfigureAwait(false);
                     continue;
