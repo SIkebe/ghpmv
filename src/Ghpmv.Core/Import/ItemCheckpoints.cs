@@ -104,22 +104,31 @@ internal sealed class ItemCheckpoints(SqliteTransaction transaction) : IDisposab
         var buffer = new ArrayBufferWriter<byte>();
         using var writer = new Utf8JsonWriter(buffer);
         writer.WriteStartObject();
-        var count = 0;
         foreach (var property in document.RootElement.EnumerateObject())
         {
             if (!Sections.Contains(property.Name, StringComparer.Ordinal))
             {
                 property.WriteTo(writer);
-                continue;
             }
-            if (property.Value.ValueKind == JsonValueKind.Null)
+        }
+        // Match ImportLog deserialization: the last section wins, then the last value for each key.
+        var count = 0;
+        foreach (var section in Sections)
+        {
+            if (!document.RootElement.TryGetProperty(section, out var map) || map.ValueKind == JsonValueKind.Null)
             {
                 continue;
             }
-            foreach (var entry in property.Value.EnumerateObject())
+            var values = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+            foreach (var entry in map.EnumerateObject())
             {
                 token.ThrowIfCancellationRequested();
-                entries.Put(property.Name, entry.Name, entry.Value.GetRawText());
+                values[entry.Name] = entry.Value;
+            }
+            foreach (var (key, value) in values)
+            {
+                token.ThrowIfCancellationRequested();
+                entries.Put(section, key, value.GetRawText());
                 count++;
             }
         }
