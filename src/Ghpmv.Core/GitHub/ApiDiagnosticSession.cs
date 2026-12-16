@@ -17,7 +17,7 @@ public sealed class ApiDiagnosticSession
     /// <summary>disabled, not-created, available, partial, or unavailable.</summary>
     public string SensitiveDiagnosticsState => SensitiveDiagnostics?.CaptureState ?? "disabled";
 
-    internal ApiRequestAttempt BeginAttempt() => new(RunId, SensitiveDiagnostics is not null);
+    internal ApiRequestAttempt BeginAttempt(int retryCount = 0) => new(RunId, SensitiveDiagnostics is not null) { RetryCount = retryCount };
 
     public static ApiRequestAttempt? GetAttempt(Exception exception)
     {
@@ -45,6 +45,7 @@ public sealed class ApiRequestAttempt
 
     public string RunId { get; }
     public string AttemptId { get; } = Guid.NewGuid().ToString("N");
+    internal int RetryCount { get; init; }
 
     /// <summary>disabled, not-captured, captured (flushed record), or failed (possibly partial record).</summary>
     public string SensitiveResponseCapture { get; internal set; }

@@ -146,7 +146,7 @@ public sealed class ProjectExporter
         {
             fieldNodes = await FetchFieldNodesAsync(ownerLogin, projectNumber, cancellationToken).ConfigureAwait(false);
         }
-        catch (GitHubGraphQLException exception)
+        catch (GitHubGraphQLException exception) when (!exception.IsRateLimitExhausted)
         {
             throw new GitHubGraphQLException(
                 "GitHub's Projects API could not enumerate this project's fields. " +

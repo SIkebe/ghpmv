@@ -103,6 +103,143 @@ public sealed class GitHubRestClientTests
         Assert.Equal("2026-03-10", handler.ApiVersion);
     }
 
+    [Fact]
+    public async Task Rest_post_replays_only_explicit_rejections_and_defers_success_reset()
+    {
+        var rejected = Response(HttpStatusCode.Forbidden, """{"message":"secondary rate limit"}""");
+        rejected.Headers.Add("Retry-After", "9");
+        var created = Response(HttpStatusCode.Created, """{"id":42}""");
+        created.Headers.Date = DateTimeOffset.UnixEpoch;
+        created.Headers.Add("X-RateLimit-Remaining", "0");
+        created.Headers.Add("X-RateLimit-Reset", "120");
+        using var handler = new SequenceHandler(rejected, created, Response(HttpStatusCode.OK, "{}"));
+        var waits = new List<TimeSpan>();
+        var messages = new List<string>();
+        using var client = new GitHubRestClient("token", null, handler, (delay, _) =>
+        {
+            waits.Add(delay);
+            return Task.CompletedTask;
+        }) { OnRetry = messages.Add, Clock = new FixedClock() };
+        var result = await client.PostAsync("issues", new { title = "secret" }, TestContext.Current.CancellationToken);
+        Assert.Equal(42, result.GetProperty("id").GetInt32());
+        Assert.Equal(TimeSpan.FromSeconds(9), Assert.Single(waits));
+        Assert.Equal(2, handler.Bodies.Count);
+        Assert.Equal(handler.Bodies[0], handler.Bodies[1]);
+        await client.GetAsync("issues", TestContext.Current.CancellationToken);
+        Assert.Equal([9d, 120], waits.Select(wait => wait.TotalSeconds));
+        Assert.Equal(2, messages.Count);
+        Assert.All(messages, message => Assert.DoesNotContain("secret", message, StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("3901")]
+    [InlineData("999999999999999999999999")]
+    public async Task Oversized_retry_after_stops_without_shortening_wait(string seconds)
+    {
+        var response = Response(HttpStatusCode.TooManyRequests, "{}");
+        response.Headers.TryAddWithoutValidation("Retry-After", seconds);
+        using var handler = new SequenceHandler(response);
+        using var client = new GitHubRestClient("token", null, handler, (_, _) => throw new InvalidOperationException());
+        var error = await Assert.ThrowsAsync<HttpRequestException>(
+            () => client.GetAsync("issues", TestContext.Current.CancellationToken));
+        Assert.Equal(HttpStatusCode.TooManyRequests, error.StatusCode);
+        Assert.Contains("65 minutes", error.Message, StringComparison.Ordinal);
+        Assert.Single(handler.Bodies);
+    }
+
+    [Fact]
+    public async Task Rest_total_budget_stops_at_last_response_and_preserves_correlation()
+    {
+        var first = Response(HttpStatusCode.Forbidden, """{"message":"API rate limit exceeded"}""");
+        first.Headers.Date = DateTimeOffset.UnixEpoch;
+        first.Headers.Add("X-RateLimit-Remaining", "0");
+        first.Headers.Add("X-RateLimit-Reset", "3600");
+        var second = Response(HttpStatusCode.TooManyRequests, "{}");
+        second.Headers.Add("Retry-After", "301");
+        using var handler = new SequenceHandler(first, second);
+        var waits = new List<TimeSpan>();
+        using var client = new GitHubRestClient("token", null, handler, (delay, _) =>
+        {
+            waits.Add(delay);
+            return Task.CompletedTask;
+        });
+        var error = await Assert.ThrowsAsync<HttpRequestException>(
+            () => client.PostValidationProbeAsync("orgs/example/issue-fields", TestContext.Current.CancellationToken));
+        var diagnostic = Assert.IsType<GitHubRestFailureDiagnostic>(GitHubRestClient.GetFailureDiagnostic(error));
+        Assert.Equal(TimeSpan.FromHours(1), Assert.Single(waits));
+        Assert.Equal(1, diagnostic.RetryCount);
+        Assert.Equal(HttpStatusCode.TooManyRequests, diagnostic.StatusCode);
+        Assert.Equal("rate-limit-exhausted", diagnostic.FailureReason);
+        Assert.Same(ApiDiagnosticSession.GetAttempt(error), diagnostic.RequestAttempt);
+        Assert.Equal(["{}", "{}"], handler.Bodies);
+        Assert.Equal(["2026-03-10", "2026-03-10"], handler.Versions);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.ServiceUnavailable, """{"message":"secondary rate limit"}""")]
+    [InlineData(HttpStatusCode.TooManyRequests, """{"id":42,"message":"secondary rate limit"}""")]
+    [InlineData(HttpStatusCode.Forbidden, """{"message":"Resource not accessible by integration"}""")]
+    public async Task Rest_does_not_replay_ambiguous_post_or_permission_error(HttpStatusCode status, string body)
+    {
+        var response = Response(status, body);
+        response.Headers.Add("Retry-After", "10");
+        using var handler = new SequenceHandler(response, Response(HttpStatusCode.OK, "{}"));
+        var delays = new List<TimeSpan>();
+        using var client = new GitHubRestClient("token", null, handler, (delay, _) =>
+        {
+            Assert.Single(handler.Bodies);
+            delays.Add(delay);
+            return Task.CompletedTask;
+        }) { Clock = new FixedClock() };
+        var error = await Assert.ThrowsAsync<HttpRequestException>(
+            () => client.PostAsync("issues", new { title = "test" }, TestContext.Current.CancellationToken));
+        Assert.Equal(status, error.StatusCode);
+        Assert.Single(handler.Bodies);
+        Assert.Empty(delays);
+        await client.GetAsync("issues", TestContext.Current.CancellationToken);
+        if (status == HttpStatusCode.Forbidden)
+        {
+            Assert.Empty(delays);
+        }
+        else
+        {
+            Assert.Equal(TimeSpan.FromSeconds(10), Assert.Single(delays));
+        }
+    }
+
+    private static HttpResponseMessage Response(HttpStatusCode status, string text) =>
+        new(status) { Content = new StringContent(text, Encoding.UTF8, "application/json") };
+
+    private sealed class FixedClock : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() => DateTimeOffset.UnixEpoch;
+    }
+
+    private sealed class SequenceHandler(params HttpResponseMessage[] responses) : HttpMessageHandler
+    {
+        public List<string?> Bodies { get; } = [];
+        public List<string> Versions { get; } = [];
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Versions.Add(request.Headers.GetValues("X-GitHub-Api-Version").Single());
+            Bodies.Add(request.Content is null ? null : await request.Content.ReadAsStringAsync(cancellationToken));
+            return responses[Bodies.Count - 1];
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                foreach (var response in responses)
+                {
+                    response.Dispose();
+                }
+            }
+            base.Dispose(disposing);
+        }
+    }
+
     private sealed class StubHandler(HttpResponseMessage response) : HttpMessageHandler
     {
         public Uri? RequestUri { get; private set; }

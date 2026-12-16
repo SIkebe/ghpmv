@@ -15,12 +15,13 @@ public sealed class GitHubGraphQLClient : IDisposable
 {
     private static readonly Uri DefaultEndpoint = new("https://api.github.com/graphql");
 
-    private const int MaxSecondaryRateLimitRetries = 5;
     private const int MaxServerErrorRetries = 3;
     private static readonly TimeSpan MaxBackoff = TimeSpan.FromSeconds(60);
 
     private readonly HttpClient _httpClient;
     private readonly Func<TimeSpan, CancellationToken, Task> _delayAsync;
+    private readonly RateLimitGate _gate = new();
+    internal TimeProvider Clock { get; init; } = TimeProvider.System;
 
     public GitHubGraphQLClient(string token, Uri? baseUrl = null)
         : this(token, baseUrl, new HttpClientHandler(), delayAsync: null)
@@ -164,10 +165,11 @@ public sealed class GitHubGraphQLClient : IDisposable
         var incompleteResultRetries = 0;
         var internalErrorRetries = 0;
         var attempt = 0;
+        var budget = new RateLimitBudget(_gate, Clock, OnRetry, _delayAsync, cancellationToken);
 
         while (true)
         {
-            using var response = await ExecuteAsync(payload, mutation, () => attempt++, cancellationToken).ConfigureAwait(false);
+            using var response = await ExecuteAsync(payload, mutation, () => attempt++, budget, cancellationToken).ConfigureAwait(false);
             try
             {
                 var document = response.Document;
@@ -241,11 +243,37 @@ public sealed class GitHubGraphQLClient : IDisposable
                         retryCount: attempt - 1);
                 }
 
+                if (RateLimitHeaders.HasLimitErrors(document.RootElement)
+                    && (mutation is not { RetryPolicy: MutationRetryPolicy.Create }
+                        || IsDefinitiveRejection(document.RootElement)))
+                {
+                    var headers = response.Headers;
+                    if (await budget.RetryAsync(headers).ConfigureAwait(false) is { } stop)
+                    {
+                        throw new GitHubGraphQLException(stop)
+                        {
+                            StatusCode = response.StatusCode,
+                            RequestId = response.RequestId,
+                            FailureReason = "rate-limit-exhausted",
+                            OperationKind = mutation is null ? "query" : "mutation",
+                            RetryCount = attempt - 1,
+                            ErrorsJson = errorsJson,
+                            ErrorType = GraphQLDiagnosticSanitizer.ErrorType(errorType),
+                            GraphQlErrors = diagnostics,
+                        };
+                    }
+                    continue;
+                }
+
                 // Projects V2 mutations occasionally fail with UNPROCESSABLE
                 // "…temporary conflict. Please try again." — the API explicitly asks
                 // for a retry and the failed attempt has no side effects.
                 if (temporaryConflictRetries < MaxServerErrorRetries
-                    && errorsJson.Contains("temporary conflict", StringComparison.OrdinalIgnoreCase))
+                    && (mutation is not { RetryPolicy: MutationRetryPolicy.Create }
+                        || !document.RootElement.TryGetProperty("data", out var conflictData) || conflictData.ValueKind == JsonValueKind.Null)
+                    && errors.ValueKind == JsonValueKind.Array && errors.GetArrayLength() == 1
+                    && GraphQLDiagnosticSanitizer.GetString(errors[0], "type") == "UNPROCESSABLE"
+                    && GraphQLDiagnosticSanitizer.GetString(errors[0], "message")?.Contains("temporary conflict", StringComparison.OrdinalIgnoreCase) == true)
                 {
                     var backoff = GetBackoff(temporaryConflictRetries);
                     temporaryConflictRetries++;
@@ -303,6 +331,13 @@ public sealed class GitHubGraphQLClient : IDisposable
             }
             catch (Exception exception)
             {
+                if (mutation is { RetryPolicy: MutationRetryPolicy.Create }
+                    && exception is GitHubGraphQLException { IsRateLimitExhausted: false })
+                {
+                    _gate.Observe(response.Headers, response.ReceivedAt,
+                        RateLimitHeaders.HasAnyLimitError(response.Document.RootElement),
+                        uncertainCreate: exception is AmbiguousMutationResultException);
+                }
                 ApiDiagnosticSession.Attach(exception, response.Attempt);
                 throw;
             }
@@ -375,9 +410,9 @@ public sealed class GitHubGraphQLClient : IDisposable
         string payload,
         MutationContext? mutation,
         Func<int> nextAttempt,
+        RateLimitBudget budget,
         CancellationToken cancellationToken)
     {
-        var secondaryRateLimitRetries = 0;
         var serverErrorRetries = 0;
 
         // A sent StringContent cannot be reused, so each attempt builds a fresh request.
@@ -388,10 +423,18 @@ public sealed class GitHubGraphQLClient : IDisposable
 
         while (true)
         {
+            if (await budget.BeforeSendAsync().ConfigureAwait(false) is { } stopped)
+            {
+                throw new GitHubGraphQLException(stopped)
+                {
+                    FailureReason = "rate-limit-exhausted",
+                    OperationKind = mutation is null ? "query" : "mutation",
+                };
+            }
             cancellationToken.ThrowIfCancellationRequested();
             var retryCount = nextAttempt();
             using var request = CreateRequest();
-            var requestAttempt = DiagnosticSession.BeginAttempt();
+            var requestAttempt = DiagnosticSession.BeginAttempt(retryCount);
             try
             {
                 HttpResponseMessage? response = null;
@@ -473,22 +516,23 @@ public sealed class GitHubGraphQLClient : IDisposable
 
                 using var _ = response;
                 var requestId = GetRequestId(response);
+                var now = Clock.GetUtcNow();
+                var headers = RateLimitHeaders.Read(response, now);
 
                 if (response.IsSuccessStatusCode)
                 {
-                    // A create has a definitive response now. Do not make returning that
-                    // result depend on a cancellable wait after the side effect completed.
-                    if (mutation is not { RetryPolicy: MutationRetryPolicy.Create })
-                    {
-                        await WaitForPrimaryRateLimitResetAsync(response, cancellationToken).ConfigureAwait(false);
-                    }
-
                     try
                     {
-                        return new GraphQLResponse(JsonDocument.Parse(body), status, requestId, body, requestAttempt);
+                        var document = JsonDocument.Parse(body);
+                        if (!RateLimitHeaders.HasLimitErrors(document.RootElement))
+                        {
+                            _gate.Observe(headers, now);
+                        }
+                        return new GraphQLResponse(document, status, requestId, body, requestAttempt, headers, now);
                     }
                     catch (JsonException)
                     {
+                        _gate.Observe(headers, now, uncertainCreate: mutation is { RetryPolicy: MutationRetryPolicy.Create });
                         if (mutation is { RetryPolicy: MutationRetryPolicy.Create })
                         {
                             throw CreateAmbiguousMutationException(
@@ -525,47 +569,39 @@ public sealed class GitHubGraphQLClient : IDisposable
 
                 CaptureFailure(mutation, status, requestId, retryCount, body, requestAttempt);
 
-                // (a) 403/429 with an explicit Retry-After header.
-                if (status is HttpStatusCode.Forbidden or HttpStatusCode.TooManyRequests
-                    && GetRetryAfter(response) is { } retryAfter)
+                if (headers.IsRejection(status, body, graphQlCreate: mutation is { RetryPolicy: MutationRetryPolicy.Create }))
                 {
-                    await NotifyAndDelayAsync(
-                        string.Create(CultureInfo.InvariantCulture, $"Rate limited ({(int)status}); honoring Retry-After: waiting {retryAfter.TotalSeconds:0}s before retrying."),
-                        retryAfter,
-                        cancellationToken).ConfigureAwait(false);
+                    if (mutation is { RetryPolicy: MutationRetryPolicy.Create } && !IsDefinitiveHttpRejection(body))
+                    {
+                        _gate.Observe(headers, now, rateLimited: true);
+                        throw CreateAmbiguousMutationException(mutation, "Rate limit response may contain a mutation result.",
+                            "ambiguous-rate-limit", statusCode: status, requestId: requestId, retryCount: retryCount);
+                    }
+                    CheckBudget(await budget.RetryAsync(headers).ConfigureAwait(false));
                     continue;
                 }
 
-                // (b) Secondary rate limit without Retry-After: exponential backoff 1s, 2s, 4s... capped at 60s.
-                if (status == HttpStatusCode.Forbidden
-                    && body.Contains("secondary rate limit", StringComparison.OrdinalIgnoreCase))
+                void CheckBudget(string? stop)
                 {
-                    if (secondaryRateLimitRetries >= MaxSecondaryRateLimitRetries)
+                    if (stop is not null)
                     {
-                        throw new GitHubGraphQLException($"Secondary rate limit persisted after {MaxSecondaryRateLimitRetries} retries.")
+                        throw new GitHubGraphQLException(stop)
                         {
                             StatusCode = status,
                             RequestId = requestId,
-                            FailureReason = "secondary-rate-limit-exhausted",
+                            FailureReason = "rate-limit-exhausted",
                             OperationKind = mutation is null ? "query" : "mutation",
                             RetryCount = retryCount,
                         };
                     }
-
-                    var backoff = GetBackoff(secondaryRateLimitRetries);
-                    secondaryRateLimitRetries++;
-                    await NotifyAndDelayAsync(
-                        string.Create(CultureInfo.InvariantCulture, $"Secondary rate limit hit; backing off {backoff.TotalSeconds:0}s (attempt {secondaryRateLimitRetries}/{MaxSecondaryRateLimitRetries})."),
-                        backoff,
-                        cancellationToken).ConfigureAwait(false);
-                    continue;
                 }
 
-                // (c) Transient server errors: exponential backoff, up to 3 retries.
+                // Transient server errors: exponential backoff, up to 3 retries.
                 if ((int)status >= 500)
                 {
                     if (mutation is { RetryPolicy: MutationRetryPolicy.Create })
                     {
+                        _gate.Observe(headers, now, uncertainCreate: true);
                         throw CreateAmbiguousMutationException(
                             mutation,
                             string.Create(CultureInfo.InvariantCulture, $"GitHub returned HTTP {(int)status} ({status})."),
@@ -589,6 +625,13 @@ public sealed class GitHubGraphQLClient : IDisposable
 
                     var backoff = GetBackoff(serverErrorRetries);
                     serverErrorRetries++;
+                    if (headers.RetryAfter > TimeSpan.Zero || headers.Exhausted)
+                    {
+                        var minimum = headers.Delay(budget.Waits);
+                        CheckBudget(await budget.WaitAsync("Server error (Retry-After or rate limit)",
+                            minimum > backoff ? minimum : backoff).ConfigureAwait(false));
+                        continue;
+                    }
                     await NotifyAndDelayAsync(
                         string.Create(CultureInfo.InvariantCulture, $"Server error {(int)status}; backing off {backoff.TotalSeconds:0}s (attempt {serverErrorRetries}/{MaxServerErrorRetries})."),
                         backoff,
@@ -632,31 +675,26 @@ public sealed class GitHubGraphQLClient : IDisposable
         }
     }
 
-    /// <summary>(d) If the primary rate limit is exhausted, waits until X-RateLimit-Reset.</summary>
-    private async Task WaitForPrimaryRateLimitResetAsync(HttpResponseMessage response, CancellationToken cancellationToken)
+    private static bool IsDefinitiveHttpRejection(string body)
     {
-        if (!TryGetHeader(response, "X-RateLimit-Remaining", out var remaining) || remaining != "0")
+        try
         {
-            return;
+            using var document = JsonDocument.Parse(body);
+            var root = document.RootElement;
+            return root.ValueKind == JsonValueKind.Object && IsDefinitiveRejection(root)
+                && (root.TryGetProperty("errors", out _) || GraphQLDiagnosticSanitizer.GetString(root, "message") is not null);
         }
-
-        if (!TryGetHeader(response, "X-RateLimit-Reset", out var resetValue)
-            || !long.TryParse(resetValue, NumberStyles.Integer, CultureInfo.InvariantCulture, out var resetEpoch))
+        catch (JsonException)
         {
-            return;
+            return false;
         }
-
-        var wait = DateTimeOffset.FromUnixTimeSeconds(resetEpoch) - DateTimeOffset.UtcNow;
-        if (wait <= TimeSpan.Zero)
-        {
-            return;
-        }
-
-        await NotifyAndDelayAsync(
-            string.Create(CultureInfo.InvariantCulture, $"Primary rate limit exhausted; waiting {wait.TotalSeconds:0}s until reset."),
-            wait,
-            cancellationToken).ConfigureAwait(false);
     }
+
+    private static bool IsDefinitiveRejection(JsonElement root) =>
+        (!root.TryGetProperty("data", out var data) || data.ValueKind == JsonValueKind.Null)
+        && (!root.TryGetProperty("errors", out var errors)
+            || (RateLimitHeaders.HasLimitErrors(root)
+                && errors.EnumerateArray().All(error => GraphQLDiagnosticSanitizer.GetString(error, "type") == "RATE_LIMITED")));
 
     private async Task NotifyAndDelayAsync(string message, TimeSpan delay, CancellationToken cancellationToken)
     {
@@ -668,28 +706,6 @@ public sealed class GitHubGraphQLClient : IDisposable
     {
         var backoff = TimeSpan.FromSeconds(Math.Pow(2, retryCount));
         return backoff > MaxBackoff ? MaxBackoff : backoff;
-    }
-
-    private static TimeSpan? GetRetryAfter(HttpResponseMessage response)
-    {
-        var retryAfter = response.Headers.RetryAfter;
-        if (retryAfter is null)
-        {
-            return null;
-        }
-
-        if (retryAfter.Delta is { } delta)
-        {
-            return delta >= TimeSpan.Zero ? delta : TimeSpan.Zero;
-        }
-
-        if (retryAfter.Date is { } date)
-        {
-            var wait = date - DateTimeOffset.UtcNow;
-            return wait >= TimeSpan.Zero ? wait : TimeSpan.Zero;
-        }
-
-        return null;
     }
 
     private static bool TryGetHeader(HttpResponseMessage response, string name, out string? value)
@@ -741,7 +757,7 @@ public sealed class GitHubGraphQLClient : IDisposable
         };
 
     private sealed record GraphQLResponse(JsonDocument Document, HttpStatusCode StatusCode, string? RequestId, string Body,
-        ApiRequestAttempt Attempt) : IDisposable
+        ApiRequestAttempt Attempt, RateLimitHeaders Headers, DateTimeOffset ReceivedAt) : IDisposable
     {
         public void Dispose() => Document.Dispose();
     }

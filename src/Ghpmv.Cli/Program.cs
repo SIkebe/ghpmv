@@ -404,6 +404,7 @@ importCommand.SetAction(async (parseResult, cancellationToken) =>
         DiagnosticSession = apiDiagnostics,
     };
     client.OnRetry = diagnostics.WriteProgress;
+    rest.OnRetry = diagnostics.WriteProgress;
     BrowserSession? session = null;
     ProjectTemplateWriteSession? templateWriteSession = null;
     Exception? importFailure = null;
@@ -2081,6 +2082,7 @@ setupCommand.SetAction(async (parseResult, cancellationToken) =>
         using var graphQl = new GitHubGraphQLClient(token, graphQlBaseUri) { DiagnosticSession = apiDiagnostics };
         graphQl.OnRetry = Console.Error.WriteLine;
         using var rest = new GitHubRestClient(token, graphQlBaseUri is null ? null : GitHubRestClient.ToRestBaseUri(graphQlBaseUri)) { DiagnosticSession = apiDiagnostics };
+        rest.OnRetry = Console.Error.WriteLine;
         var fixturePreflightCompleted = false;
         async Task ValidateFixtureBeforeWriteAsync(CancellationToken ct)
         {

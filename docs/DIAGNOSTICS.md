@@ -221,6 +221,16 @@ Local correlation IDs contain no user or server data and are not sent to GitHub 
 
 For cleanup failures, use the IDs in `cleanupFailures[].exceptions[]`: they refer to HTTP attempts separate from the original failure. A file moved or deleted later will no longer be accessible at its recorded absolute path.
 
+### Rate limits and wait budgets
+
+GitHub can report a rate limit in [GraphQL HTTP 200 errors or HTTP 403](https://docs.github.com/en/graphql/overview/rate-limits-and-query-limits-for-the-graphql-api#exceeding-the-rate-limit) and [REST HTTP 403 or 429](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api#exceeding-the-rate-limit). ghpmv also handles GraphQL HTTP 429. An ordinary permission denial is not a reason to retry. A successful response with `X-RateLimit-Remaining: 0` returns immediately so the caller can save its result. The same client waits before its next send, not after its last one.
+
+For a rate-limit rejection, ghpmv honors the later of `Retry-After` (seconds or HTTP date) and `X-RateLimit-Reset` (UTC epoch seconds, only with zero remaining). Absolute times use the server `Date` when available. Without a usable future delay, GitHub says to “wait for at least one minute before retrying.” ghpmv uses 1, 2, 4, 8, then 16 minutes without hints and at least doubles the previous secondary wait on repeated secondary limits. Retryable GraphQL 5xx responses also respect `Retry-After`; REST does not retry transport failures or 5xx responses.
+
+**ghpmv policy:** at most five rate-limit waits totaling at most 65 minutes per logical API operation (one page, not the entire migration). This allows a full hourly reset with five minutes of margin. Deferred waits and server-directed 5xx waits count toward this budget; ordinary transient retries and network time do not. If the next wait would exceed either limit, ghpmv stops with `rate-limit-exhausted` instead of shortening it. Progress on stderr includes the reason, duration, wait number, and cumulative delay. A stop before the first send has no `attemptId`. Cancellation interrupts the wait. Cooldowns are in memory per client, not coordinated across processes, clients, or already in-flight requests.
+
+Only definitive rejections can trigger automatic replay of a create. For example, GraphQL `RATE_LIMITED` errors without data can be retried, but mixed or partial creation results are not replayed. An uncertain create fails immediately; the same client honors the cooldown before its next request, including a reconciliation read. Inspect the target and pending state before resuming an ambiguous creation. Do not repeatedly restart the CLI to bypass a cooldown.
+
 ### When retries occur
 
 This diagram shows a **retryable read Query**. An ambiguous creation Mutation is not automatically resent this way.

@@ -138,7 +138,8 @@ public static class MigrationDiagnostics
     public static string ApiFailureSummary(GitHubGraphQLException exception) =>
         exception is AmbiguousMutationResultException
             ? "Mutation result is ambiguous. Automatic retry was stopped to avoid duplicates."
-            : string.Create(CultureInfo.InvariantCulture,
+            : (exception.IsRateLimitExhausted ? RateLimitBudget.StopSummary + " " : string.Empty)
+                + string.Create(CultureInfo.InvariantCulture,
                 $"GitHub GraphQL request failed (HTTP {(exception.StatusCode is { } status ? $"{(int)status} {status}" : "unavailable")}, code {GraphQLDiagnosticSanitizer.ErrorType(exception.ErrorType) ?? "unknown"}, request ID {GraphQLDiagnosticSanitizer.RequestId(exception.RequestId) ?? "unavailable"}, retries {exception.RetryCount}).");
 
     public static IEnumerable<string> Lines(MigrationDiagnosticContext context)

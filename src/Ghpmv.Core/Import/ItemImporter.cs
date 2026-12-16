@@ -1346,7 +1346,7 @@ public sealed class ItemImporter
                 state.ArchiveErrorContext = null;
                 await log.SaveStateAsync(logDirectory, stateKey, cancellationToken).ConfigureAwait(false);
             }
-            catch (GitHubGraphQLException exception)
+            catch (GitHubGraphQLException exception) when (!exception.IsRateLimitExhausted)
             {
                 if (await IsItemArchivedAsync(state.TargetItemId, cancellationToken).ConfigureAwait(false))
                 {
@@ -1434,7 +1434,7 @@ public sealed class ItemImporter
                 requiredResultPath: "item.id",
                 cancellationToken: cancellationToken).ConfigureAwait(false);
         }
-        catch (Exception exception) when (exception is GitHubGraphQLException or AmbiguousMutationResultException)
+        catch (GitHubGraphQLException exception) when (!exception.IsRateLimitExhausted)
         {
             if (!await IsItemArchivedAsync(state.TargetItemId, cancellationToken).ConfigureAwait(false))
             {
