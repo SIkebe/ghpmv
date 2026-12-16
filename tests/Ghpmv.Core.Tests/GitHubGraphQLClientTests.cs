@@ -490,6 +490,7 @@ public class GitHubGraphQLClientTests
     [InlineData(HttpStatusCode.OK, """{"data":{"createThing":{"id":"created"}},"errors":[{"type":"RATE_LIMITED"}]}""")]
     [InlineData(HttpStatusCode.OK, """{"errors":[{"type":"RATE_LIMITED"},{"type":"INTERNAL"}]}""")]
     [InlineData(HttpStatusCode.OK, """{"errors":[{"type":"RATE_LIMITED"},{"type":"INTERNAL"}]}""", false)]
+    [InlineData(HttpStatusCode.Forbidden, """{"errors":[{"type":"RATE_LIMITED"},{"type":"INTERNAL"}]}""", false)]
     [InlineData(HttpStatusCode.OK, """{"data":{}}""")]
     [InlineData(HttpStatusCode.OK, """{"data":{"createThing":{"id":null}}}""")]
     [InlineData(HttpStatusCode.OK, "{")]
@@ -517,6 +518,30 @@ public class GitHubGraphQLClientTests
         Assert.Empty(delays);
         Assert.Equal("octocat", await client.GetViewerLoginAsync(TestContext.Current.CancellationToken));
         Assert.Equal(TimeSpan.FromSeconds(retryAfter ? 30 : 60), Assert.Single(delays));
+    }
+
+    [Fact]
+    public async Task Forbidden_secondary_limit_without_create_data_defers_wait_without_replaying()
+    {
+        var response = JsonResponse(HttpStatusCode.OK,
+            """{"data":null,"errors":[{"type":"FORBIDDEN","message":"You have exceeded a secondary rate limit."}]}""");
+        response.Headers.Add("Retry-After", "30");
+        using var handler = new StubHandler(response, JsonResponse(HttpStatusCode.OK, ViewerData));
+        var delays = new List<TimeSpan>();
+        using var client = new GitHubGraphQLClient("token", null, handler, (delay, _) =>
+        {
+            Assert.Single(handler.RequestBodies);
+            delays.Add(delay);
+            return Task.CompletedTask;
+        }) { Clock = new FixedClock() };
+
+        var error = await Assert.ThrowsAsync<GitHubGraphQLException>(() => client.MutationAsync(
+            "createThing", "mutation { createThing { id } }", requiredResultPath: "id",
+            cancellationToken: TestContext.Current.CancellationToken));
+        Assert.Equal("FORBIDDEN", error.ErrorType);
+        Assert.Empty(delays);
+        Assert.Equal("octocat", await client.GetViewerLoginAsync(TestContext.Current.CancellationToken));
+        Assert.Equal(TimeSpan.FromSeconds(30), Assert.Single(delays));
     }
 
     [Fact]

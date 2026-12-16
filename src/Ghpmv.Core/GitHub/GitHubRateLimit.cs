@@ -34,7 +34,7 @@ internal readonly record struct RateLimitHeaders(bool Exhausted, TimeSpan Reset,
         return new(exhausted, reset, after);
     }
 
-    public bool IsRejection(HttpStatusCode status, string body)
+    public bool IsRejection(HttpStatusCode status, string body, bool graphQlCreate = false)
     {
         if (status == HttpStatusCode.TooManyRequests)
         {
@@ -48,7 +48,7 @@ internal readonly record struct RateLimitHeaders(bool Exhausted, TimeSpan Reset,
         {
             using var document = JsonDocument.Parse(body);
             var root = document.RootElement;
-            if (IsLimitMessage(root) || HasLimitErrors(root))
+            if (IsLimitMessage(root) || (graphQlCreate ? HasAnyLimitError(root) : HasLimitErrors(root)))
             {
                 return true;
             }

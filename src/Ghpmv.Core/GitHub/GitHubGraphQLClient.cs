@@ -331,10 +331,12 @@ public sealed class GitHubGraphQLClient : IDisposable
             }
             catch (Exception exception)
             {
-                if (exception is AmbiguousMutationResultException)
+                if (mutation is { RetryPolicy: MutationRetryPolicy.Create }
+                    && exception is GitHubGraphQLException { IsRateLimitExhausted: false })
                 {
                     _gate.Observe(response.Headers, response.ReceivedAt,
-                        RateLimitHeaders.HasAnyLimitError(response.Document.RootElement), uncertainCreate: true);
+                        RateLimitHeaders.HasAnyLimitError(response.Document.RootElement),
+                        uncertainCreate: exception is AmbiguousMutationResultException);
                 }
                 ApiDiagnosticSession.Attach(exception, response.Attempt);
                 throw;
@@ -567,7 +569,7 @@ public sealed class GitHubGraphQLClient : IDisposable
 
                 CaptureFailure(mutation, status, requestId, retryCount, body, requestAttempt);
 
-                if (headers.IsRejection(status, body))
+                if (headers.IsRejection(status, body, graphQlCreate: mutation is { RetryPolicy: MutationRetryPolicy.Create }))
                 {
                     if (mutation is { RetryPolicy: MutationRetryPolicy.Create } && !IsDefinitiveHttpRejection(body))
                     {
