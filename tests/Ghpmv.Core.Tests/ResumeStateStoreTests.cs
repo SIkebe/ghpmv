@@ -383,6 +383,23 @@ public sealed class ResumeStateStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task Upgrade_preserves_last_legacy_section_and_last_value_per_key()
+    {
+        const string json = """
+            {"schemaVersion":2,"projectId":"P","sourceSnapshotFingerprint":"original",
+             "items":{},"itemStates":{},"pendingDrafts":{},"pendingContents":{},
+             "statusUpdates":{"1":"discarded"},"statusUpdates":{"0":"old","0":"current"}}
+            """;
+        var expected = ImportLog.Deserialize(json);
+        Assert.Equal("current", Assert.Single(expected.StatusUpdates).Value);
+        await File.WriteAllTextAsync(Path.Combine(directory, ImportLog.FileName), json, Token);
+
+        var migrated = await ImportLog.LoadAsync(directory, Token);
+        Assert.Equal(expected.StatusUpdates, migrated!.StatusUpdates);
+        Assert.Equal(expected.StatusUpdates, (await ImportLog.LoadAsync(directory, Token))!.StatusUpdates);
+    }
+
+    [Fact]
     public async Task Duplicate_legacy_properties_cannot_mask_failure_during_projection()
     {
         var json = JsonSerializer.Serialize(Log, ImportLogJsonContext.Default.ImportLog);
