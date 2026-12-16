@@ -16,11 +16,9 @@ public static class SnapshotFile
         Directory.CreateDirectory(directory);
         var path = Path.Combine(directory, FileName);
 
-        var stream = File.Create(path);
-        await using (stream.ConfigureAwait(false))
-        {
-            await JsonSerializer.SerializeAsync(stream, snapshot, SnapshotJsonContext.Default.ProjectSnapshot, cancellationToken).ConfigureAwait(false);
-        }
+        await AtomicFile.WriteAsync(path, overwrite: true,
+            stream => JsonSerializer.SerializeAsync(stream, snapshot, SnapshotJsonContext.Default.ProjectSnapshot, cancellationToken),
+            cancellationToken).ConfigureAwait(false);
 
         return path;
     }

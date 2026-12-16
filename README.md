@@ -81,6 +81,23 @@ generated CSV when that mapping is needed. Use the same mapping files for `impor
 and `verify`. Tokens can be passed with `--token`; otherwise `ghpmv` checks the
 `GITHUB_TOKEN` and then `GHPMV_TOKEN` environment variables.
 
+`export` replaces each `snapshot.json` only after the new JSON has been written
+and closed. If saving fails, the previous snapshot remains available. If CSV
+generation fails **after** the snapshot was saved, recover without another API
+call, token, or browser session:
+
+```sh
+ghpmv mapping-templates --in ./snapshot
+ghpmv mapping-templates --in ./snapshot --out ./fresh-templates
+ghpmv mapping-templates --in ./exports/12 --in ./exports/34 --out ./exports
+```
+
+Only missing CSVs are created. Existing files are preserved and missing candidates
+are reported on stderr. Use an empty output directory for fresh copies. For
+multiple projects, list each snapshot directory explicitly and supply `--out`.
+This command does not check freshness or resume incomplete downloads. `verify`
+still reads the target anew.
+
 `verify` reports an overall result and a result for Project, Field, Item, StatusUpdate, View, Workflow, Collaborator, LinkedRepository, and TeamLink:
 
 | Result | Meaning |

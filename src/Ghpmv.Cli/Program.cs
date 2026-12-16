@@ -220,7 +220,7 @@ exportCommand.SetAction(async (parseResult, cancellationToken) =>
         await NotifyUpdateAsync(updateCheck);
         return 0;
     }
-    catch (Exception exception) when (exception is GitHubGraphQLException or InvalidOperationException or IOException or PlaywrightException or TimeoutException or ArgumentException or FormatException or JsonException or KeyNotFoundException)
+    catch (Exception exception) when (exception is GitHubGraphQLException or InvalidOperationException or IOException or UnauthorizedAccessException or PlaywrightException or TimeoutException or ArgumentException or FormatException or JsonException or KeyNotFoundException)
     {
         Console.Error.WriteLine($"error: {exception.Message}");
         return 1;
@@ -908,6 +908,50 @@ importCommand.SetAction(async (parseResult, cancellationToken) =>
 });
 
 rootCommand.Subcommands.Add(importCommand);
+
+var mappingInputs = new Option<string[]>("--in")
+{
+    Description = "Snapshot directories to include. Repeat for multiple projects.",
+    Required = true,
+    Arity = ArgumentArity.OneOrMore,
+};
+var mappingOutput = new Option<string?>("--out")
+{
+    Description = "Destination for missing CSV templates. Defaults to the single input directory.",
+};
+var mappingCommand = new Command("mapping-templates", "Generate missing mapping CSVs from local snapshots without network access or overwriting edits.")
+{
+    mappingInputs,
+    mappingOutput,
+};
+mappingCommand.SetAction(async (parseResult, cancellationToken) =>
+{
+    var inputs = parseResult.GetValue(mappingInputs)!;
+    var output = parseResult.GetValue(mappingOutput);
+    if (inputs.Length > 1 && output is null)
+    {
+        Console.Error.WriteLine("error: --out is required for multiple snapshot directories.");
+        return 1;
+    }
+
+    try
+    {
+        var snapshots = new List<ProjectSnapshot>();
+        foreach (var input in inputs)
+        {
+            snapshots.Add(await SnapshotFile.LoadAsync(input, cancellationToken));
+        }
+
+        await MappingTemplates.WriteAsync(snapshots, output ?? inputs[0], Console.Error.WriteLine, cancellationToken);
+        return 0;
+    }
+    catch (Exception exception) when (exception is IOException or InvalidDataException or UnauthorizedAccessException or JsonException or ArgumentException)
+    {
+        Console.Error.WriteLine($"error: {exception.Message}");
+        return 1;
+    }
+});
+rootCommand.Subcommands.Add(mappingCommand);
 
 var requirementsCommand = new Command("requirements", "Inspect a snapshot and print the target capabilities required before import.")
 {
