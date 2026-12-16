@@ -495,14 +495,21 @@ public class GitHubGraphQLClientTests
     {
         var response = JsonResponse(status, body);
         response.Headers.Add("Retry-After", "30");
-        using var handler = new StubHandler(response);
+        using var handler = new StubHandler(response, JsonResponse(HttpStatusCode.OK, ViewerData));
         var delays = new List<TimeSpan>();
-        using var client = CreateClient(handler, delays);
+        using var client = new GitHubGraphQLClient("token", null, handler, (delay, _) =>
+        {
+            Assert.Single(handler.RequestBodies);
+            delays.Add(delay);
+            return Task.CompletedTask;
+        }) { Clock = new FixedClock() };
         await Assert.ThrowsAsync<AmbiguousMutationResultException>(() => client.MutationAsync(
             "createThing", "mutation { createThing { id } }", requiredResultPath: "id",
             cancellationToken: TestContext.Current.CancellationToken));
         Assert.Single(handler.RequestBodies);
         Assert.Empty(delays);
+        Assert.Equal("octocat", await client.GetViewerLoginAsync(TestContext.Current.CancellationToken));
+        Assert.Equal(TimeSpan.FromSeconds(30), Assert.Single(delays));
     }
 
     [Fact]

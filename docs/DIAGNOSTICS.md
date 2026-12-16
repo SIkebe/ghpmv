@@ -225,7 +225,7 @@ For a rate-limit rejection, ghpmv honors the later of `Retry-After` (seconds or 
 
 **ghpmv policy:** at most five rate-limit waits totaling at most 65 minutes per logical API operation (one page, not the entire migration). This allows a full hourly reset with five minutes of margin. Deferred waits and server-directed 5xx waits count toward this budget; ordinary transient retries and network time do not. If the next wait would exceed either limit, ghpmv stops with `rate-limit-exhausted` instead of shortening it. Progress on stderr includes the reason, duration, wait number, and cumulative delay. A stop before the first send has no `attemptId`. Cancellation interrupts the wait. Cooldowns are in memory per client, not coordinated across processes, clients, or already in-flight requests.
 
-Only definitive rejections can trigger automatic replay of a create. For example, GraphQL `RATE_LIMITED` errors without data can be retried, but mixed or partial creation results are not replayed. Inspect the target and pending state before resuming an ambiguous creation. Do not repeatedly restart the CLI to bypass a cooldown.
+Only definitive rejections can trigger automatic replay of a create. For example, GraphQL `RATE_LIMITED` errors without data can be retried, but mixed or partial creation results are not replayed. An uncertain create fails immediately; the same client honors the cooldown before its next request, including a reconciliation read. Inspect the target and pending state before resuming an ambiguous creation. Do not repeatedly restart the CLI to bypass a cooldown.
 
 ### When retries occur
 

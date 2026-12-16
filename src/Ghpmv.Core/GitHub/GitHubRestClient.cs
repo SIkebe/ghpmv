@@ -164,14 +164,18 @@ public sealed class GitHubRestClient : IDisposable
                 var headers = RateLimitHeaders.Read(response, now);
                 if (response.StatusCode is not (HttpStatusCode.Forbidden or HttpStatusCode.TooManyRequests))
                 {
-                    _gate.Observe(headers, now);
+                    _gate.Observe(headers, now, uncertainCreate: operation == ApiOperation.RestPost && (int)response.StatusCode >= 500);
                     return response;
                 }
 
                 var text = await ReadBodyAsync(response, operation, cancellationToken).ConfigureAwait(false);
-                if (!headers.IsRejection(response.StatusCode, text)
-                    || (operation == ApiOperation.RestPost && !IsPostRejection(text)))
+                if (!headers.IsRejection(response.StatusCode, text))
                 {
+                    return response;
+                }
+                if (operation == ApiOperation.RestPost && !IsPostRejection(text))
+                {
+                    _gate.Observe(headers, now, rateLimited: true);
                     return response;
                 }
                 CaptureFailure(response, operation, text);

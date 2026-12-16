@@ -183,12 +183,28 @@ public sealed class GitHubRestClientTests
     {
         var response = Response(status, body);
         response.Headers.Add("Retry-After", "10");
-        using var handler = new SequenceHandler(response);
-        using var client = new GitHubRestClient("token", null, handler, (_, _) => throw new InvalidOperationException());
+        using var handler = new SequenceHandler(response, Response(HttpStatusCode.OK, "{}"));
+        var delays = new List<TimeSpan>();
+        using var client = new GitHubRestClient("token", null, handler, (delay, _) =>
+        {
+            Assert.Single(handler.Bodies);
+            delays.Add(delay);
+            return Task.CompletedTask;
+        }) { Clock = new FixedClock() };
         var error = await Assert.ThrowsAsync<HttpRequestException>(
             () => client.PostAsync("issues", new { title = "test" }, TestContext.Current.CancellationToken));
         Assert.Equal(status, error.StatusCode);
         Assert.Single(handler.Bodies);
+        Assert.Empty(delays);
+        await client.GetAsync("issues", TestContext.Current.CancellationToken);
+        if (status == HttpStatusCode.Forbidden)
+        {
+            Assert.Empty(delays);
+        }
+        else
+        {
+            Assert.Equal(TimeSpan.FromSeconds(10), Assert.Single(delays));
+        }
     }
 
     private static HttpResponseMessage Response(HttpStatusCode status, string text) =>

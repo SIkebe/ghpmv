@@ -507,7 +507,7 @@ public sealed class GitHubGraphQLClient : IDisposable
                     throw new OperationCanceledException("GitHub request cancelled.", cancellationToken);
                 }
 
-                using var _ = response;
+                using var responseLifetime = response;
                 var requestId = GetRequestId(response);
                 var now = Clock.GetUtcNow();
                 var headers = RateLimitHeaders.Read(response, now);
@@ -517,9 +517,14 @@ public sealed class GitHubGraphQLClient : IDisposable
                     try
                     {
                         var document = JsonDocument.Parse(body);
-                        if (!RateLimitHeaders.HasLimitErrors(document.RootElement))
+                        var rateLimited = RateLimitHeaders.HasLimitErrors(document.RootElement);
+                        if (!rateLimited || (mutation is { RetryPolicy: MutationRetryPolicy.Create }
+                            && !IsDefinitiveRejection(document.RootElement)))
                         {
-                            _gate.Observe(headers, now);
+                            _gate.Observe(headers, now, rateLimited, uncertainCreate:
+                                mutation is { RetryPolicy: MutationRetryPolicy.Create }
+                                && document.RootElement.ValueKind == JsonValueKind.Object
+                                && document.RootElement.TryGetProperty("errors", out _));
                         }
                         return new GraphQLResponse(document, status, requestId, body, requestAttempt, headers);
                     }
@@ -566,6 +571,7 @@ public sealed class GitHubGraphQLClient : IDisposable
                 {
                     if (mutation is { RetryPolicy: MutationRetryPolicy.Create } && !IsDefinitiveHttpRejection(body))
                     {
+                        _gate.Observe(headers, now, rateLimited: true);
                         throw CreateAmbiguousMutationException(mutation, "Rate limit response may contain a mutation result.",
                             "ambiguous-rate-limit", statusCode: status, requestId: requestId, retryCount: retryCount);
                     }
@@ -593,6 +599,7 @@ public sealed class GitHubGraphQLClient : IDisposable
                 {
                     if (mutation is { RetryPolicy: MutationRetryPolicy.Create })
                     {
+                        _gate.Observe(headers, now, uncertainCreate: true);
                         throw CreateAmbiguousMutationException(
                             mutation,
                             string.Create(CultureInfo.InvariantCulture, $"GitHub returned HTTP {(int)status} ({status})."),

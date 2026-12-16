@@ -156,9 +156,9 @@ internal sealed class RateLimitGate
     }
     private Pending? _pending;
 
-    public void Observe(RateLimitHeaders headers, DateTimeOffset now)
+    public void Observe(RateLimitHeaders headers, DateTimeOffset now, bool rateLimited = false, bool uncertainCreate = false)
     {
-        if (headers.Exhausted)
+        if (headers.Exhausted || rateLimited || (uncertainCreate && headers.RetryAfter > TimeSpan.Zero))
         {
             Defer(headers.Reason, now, headers.Delay(0));
         }
