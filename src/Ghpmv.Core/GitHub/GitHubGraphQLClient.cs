@@ -331,6 +331,11 @@ public sealed class GitHubGraphQLClient : IDisposable
             }
             catch (Exception exception)
             {
+                if (exception is AmbiguousMutationResultException)
+                {
+                    _gate.Observe(response.Headers, response.ReceivedAt,
+                        RateLimitHeaders.HasAnyLimitError(response.Document.RootElement), uncertainCreate: true);
+                }
                 ApiDiagnosticSession.Attach(exception, response.Attempt);
                 throw;
             }
@@ -507,7 +512,7 @@ public sealed class GitHubGraphQLClient : IDisposable
                     throw new OperationCanceledException("GitHub request cancelled.", cancellationToken);
                 }
 
-                using var responseLifetime = response;
+                using var _ = response;
                 var requestId = GetRequestId(response);
                 var now = Clock.GetUtcNow();
                 var headers = RateLimitHeaders.Read(response, now);
@@ -517,20 +522,15 @@ public sealed class GitHubGraphQLClient : IDisposable
                     try
                     {
                         var document = JsonDocument.Parse(body);
-                        var rateLimited = RateLimitHeaders.HasLimitErrors(document.RootElement);
-                        if (!rateLimited || (mutation is { RetryPolicy: MutationRetryPolicy.Create }
-                            && !IsDefinitiveRejection(document.RootElement)))
+                        if (!RateLimitHeaders.HasLimitErrors(document.RootElement))
                         {
-                            _gate.Observe(headers, now, rateLimited, uncertainCreate:
-                                mutation is { RetryPolicy: MutationRetryPolicy.Create }
-                                && document.RootElement.ValueKind == JsonValueKind.Object
-                                && document.RootElement.TryGetProperty("errors", out _));
+                            _gate.Observe(headers, now);
                         }
-                        return new GraphQLResponse(document, status, requestId, body, requestAttempt, headers);
+                        return new GraphQLResponse(document, status, requestId, body, requestAttempt, headers, now);
                     }
                     catch (JsonException)
                     {
-                        _gate.Observe(headers, now);
+                        _gate.Observe(headers, now, uncertainCreate: mutation is { RetryPolicy: MutationRetryPolicy.Create });
                         if (mutation is { RetryPolicy: MutationRetryPolicy.Create })
                         {
                             throw CreateAmbiguousMutationException(
@@ -755,7 +755,7 @@ public sealed class GitHubGraphQLClient : IDisposable
         };
 
     private sealed record GraphQLResponse(JsonDocument Document, HttpStatusCode StatusCode, string? RequestId, string Body,
-        ApiRequestAttempt Attempt, RateLimitHeaders Headers) : IDisposable
+        ApiRequestAttempt Attempt, RateLimitHeaders Headers, DateTimeOffset ReceivedAt) : IDisposable
     {
         public void Dispose() => Document.Dispose();
     }

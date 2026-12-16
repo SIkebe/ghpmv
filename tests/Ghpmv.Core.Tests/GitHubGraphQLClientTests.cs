@@ -489,12 +489,19 @@ public class GitHubGraphQLClientTests
     [Theory]
     [InlineData(HttpStatusCode.OK, """{"data":{"createThing":{"id":"created"}},"errors":[{"type":"RATE_LIMITED"}]}""")]
     [InlineData(HttpStatusCode.OK, """{"errors":[{"type":"RATE_LIMITED"},{"type":"INTERNAL"}]}""")]
+    [InlineData(HttpStatusCode.OK, """{"errors":[{"type":"RATE_LIMITED"},{"type":"INTERNAL"}]}""", false)]
+    [InlineData(HttpStatusCode.OK, """{"data":{}}""")]
+    [InlineData(HttpStatusCode.OK, """{"data":{"createThing":{"id":null}}}""")]
+    [InlineData(HttpStatusCode.OK, "{")]
     [InlineData(HttpStatusCode.TooManyRequests, """{"data":{"createThing":{"id":"created"}}}""")]
     [InlineData(HttpStatusCode.ServiceUnavailable, """{"message":"secondary rate limit"}""")]
-    public async Task Rate_headers_never_replay_uncertain_creates(HttpStatusCode status, string body)
+    public async Task Rate_headers_never_replay_uncertain_creates(HttpStatusCode status, string body, bool retryAfter = true)
     {
         var response = JsonResponse(status, body);
-        response.Headers.Add("Retry-After", "30");
+        if (retryAfter)
+        {
+            response.Headers.Add("Retry-After", "30");
+        }
         using var handler = new StubHandler(response, JsonResponse(HttpStatusCode.OK, ViewerData));
         var delays = new List<TimeSpan>();
         using var client = new GitHubGraphQLClient("token", null, handler, (delay, _) =>
@@ -509,7 +516,7 @@ public class GitHubGraphQLClientTests
         Assert.Single(handler.RequestBodies);
         Assert.Empty(delays);
         Assert.Equal("octocat", await client.GetViewerLoginAsync(TestContext.Current.CancellationToken));
-        Assert.Equal(TimeSpan.FromSeconds(30), Assert.Single(delays));
+        Assert.Equal(TimeSpan.FromSeconds(retryAfter ? 30 : 60), Assert.Single(delays));
     }
 
     [Fact]

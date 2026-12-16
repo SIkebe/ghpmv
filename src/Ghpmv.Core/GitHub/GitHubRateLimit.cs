@@ -74,8 +74,14 @@ internal readonly record struct RateLimitHeaders(bool Exhausted, TimeSpan Reset,
     public static bool HasLimitErrors(JsonElement root) =>
         root.ValueKind == JsonValueKind.Object && root.TryGetProperty("errors", out var errors)
         && errors.ValueKind == JsonValueKind.Array && errors.GetArrayLength() > 0
-        && errors.EnumerateArray().All(error =>
-            GraphQLDiagnosticSanitizer.GetString(error, "type") == "RATE_LIMITED" || IsLimitMessage(error));
+        && errors.EnumerateArray().All(IsLimitError);
+
+    public static bool HasAnyLimitError(JsonElement root) =>
+        root.ValueKind == JsonValueKind.Object && root.TryGetProperty("errors", out var errors)
+        && errors.ValueKind == JsonValueKind.Array && errors.EnumerateArray().Any(IsLimitError);
+
+    private static bool IsLimitError(JsonElement error) =>
+        GraphQLDiagnosticSanitizer.GetString(error, "type") == "RATE_LIMITED" || IsLimitMessage(error);
 
     private static bool IsLimitMessage(JsonElement error) =>
         GraphQLDiagnosticSanitizer.GetString(error, "message") is { } message
