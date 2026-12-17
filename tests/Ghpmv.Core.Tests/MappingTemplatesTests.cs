@@ -7,6 +7,41 @@ namespace Ghpmv.Core.Tests;
 public class MappingTemplatesTests
 {
     [Fact]
+    public async Task Offline_command_preserves_edits_and_combines_only_explicit_snapshots()
+    {
+        var token = TestContext.Current.CancellationToken;
+        var directory = Directory.CreateTempSubdirectory("ghpmv-templates-").FullName;
+        try
+        {
+            await SnapshotFile.SaveAsync(SnapshotWithItems(IssueItem("org/one")), directory, token);
+            var csv = Path.Combine(directory, MappingTemplates.RepositoryMappingFileName);
+            const string edited = "source,target\norg/old,other/new\n";
+            await File.WriteAllTextAsync(csv, edited, token);
+            var single = await CliTestRunner.RunCliAsync(directory, ["mapping-templates", "--in", "."], clearTokens: true);
+            Assert.Equal(0, single.ExitCode);
+            Assert.Equal(edited, await File.ReadAllTextAsync(csv, token));
+            Assert.Contains("Missing candidates: org/one", single.Error, StringComparison.Ordinal);
+            Assert.True(File.Exists(Path.Combine(directory, MappingTemplates.OrganizationMappingFileName)));
+
+            string[] args = ["mapping-templates", "--in", ".", "--in", "second", "--out", "fresh"];
+            var missing = await CliTestRunner.RunCliAsync(directory, args, clearTokens: true);
+            Assert.Equal(1, missing.ExitCode);
+            Assert.StartsWith("error:", missing.Error, StringComparison.Ordinal);
+            Assert.False(Directory.Exists(Path.Combine(directory, "fresh")));
+
+            await SnapshotFile.SaveAsync(SnapshotWithItems(IssueItem("org/two")), Path.Combine(directory, "second"), token);
+            var combined = await CliTestRunner.RunCliAsync(directory, args, clearTokens: true);
+            Assert.Equal(0, combined.ExitCode);
+            Assert.Equal("source,target\norg/one,\norg/two,\n",
+                await File.ReadAllTextAsync(Path.Combine(directory, "fresh", MappingTemplates.RepositoryMappingFileName), token));
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Fact]
     public void ExtractSourceRepositories_dedupes_case_insensitively_preserving_order()
     {
         var snapshot = SnapshotWithItems(

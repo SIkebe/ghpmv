@@ -7,6 +7,33 @@ namespace Ghpmv.Core.Tests;
 public class SnapshotTests
 {
     [Fact]
+    public async Task Cancelled_save_preserves_previous_snapshot_until_a_complete_replacement()
+    {
+        var directory = Directory.CreateTempSubdirectory("ghpmv-replace-").FullName;
+        var token = TestContext.Current.CancellationToken;
+        try
+        {
+            var original = CreateFullSnapshot();
+            var path = await SnapshotFile.SaveAsync(original, directory, token);
+            var bytes = await File.ReadAllBytesAsync(path, token);
+            var replacement = original with { Items = [] };
+            using var cancelled = CancellationTokenSource.CreateLinkedTokenSource(token);
+            await cancelled.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(
+                () => SnapshotFile.SaveAsync(replacement, directory, cancelled.Token));
+            Assert.Equal(bytes, await File.ReadAllBytesAsync(path, token));
+            Assert.Equal(path, Assert.Single(Directory.GetFiles(directory)));
+
+            await SnapshotFile.SaveAsync(replacement, directory, token);
+            Assert.Empty((await SnapshotFile.LoadAsync(directory, token)).Items);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Fact]
     public void Optional_source_identity_round_trips_and_old_snapshots_leave_identity_unknown()
     {
         var old = CreateFullSnapshot();

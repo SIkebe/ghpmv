@@ -223,7 +223,14 @@ public static class MappingTemplates
             builder.Append(rowFactory(source)).Append('\n');
         }
 
-        await File.WriteAllTextAsync(path, builder.ToString(), cancellationToken).ConfigureAwait(false);
+        await AtomicFile.WriteAsync(path, overwrite: false, async stream =>
+        {
+            var writer = new StreamWriter(stream, leaveOpen: true);
+            await using (writer.ConfigureAwait(false))
+            {
+                await writer.WriteAsync(builder, cancellationToken).ConfigureAwait(false);
+            }
+        }, cancellationToken).ConfigureAwait(false);
         onProgress?.Invoke($"Mapping template written to {path} (fill in the target column before import).");
     }
 }
