@@ -41,7 +41,7 @@ dotnet test tests/Ghpmv.Browser.Tests/Ghpmv.Browser.Tests.csproj -c Release --fi
 GitHub Actions workflows are linted with the version pinned in `tools/ghalint/go.mod`. gh-aw's generated `*.lock.yml` files contain compiler-owned jobs and OTLP environment variables that cannot satisfy two non-disableable ghalint policies, so CI lints a copy of `.github/workflows/` without them; locally, ignore findings reported only for `*.lock.yml`:
 
 ```powershell
-go install github.com/suzuki-shunsuke/ghalint/cmd/ghalint@v1.5.7
+go install github.com/suzuki-shunsuke/ghalint/cmd/ghalint@v1.6.0
 ghalint run
 ```
 
